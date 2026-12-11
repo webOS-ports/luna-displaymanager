@@ -233,6 +233,12 @@ DisplayManager::DisplayManager()
     , m_proximityEnabled(false)
     , m_proximityActivated(false)
     , m_proximitySensor(NULL)
+    , m_tapToWake(false)
+    , m_tapToWakeSupported(false)
+    , m_wakeGestureArmed(false)
+    , m_wakeGesturePending(false)
+    , m_wakeProximitySensor(NULL)
+    , m_wakeProximityTimer(new Timer<DisplayManager>(HostBase::instance()->masterTimer(), this, &DisplayManager::wakeProximityTimeout))
     , m_calbackOnToken(0)
     , m_calbackOffToken(0)
     , m_displayOn(false)
@@ -487,6 +493,14 @@ DisplayManager::DisplayManager()
             object = 0;
         }
 
+        LPAppCopyValueCJ (prefHandle, "tapToWake", &object);
+        if (object)
+        {
+            m_tapToWake = json_object_get_boolean(json_object_object_get(object, "tapToWake"));
+            json_object_put(object);
+            object = 0;
+        }
+
         // discard the prefs handle
         LPAppFreeHandle (prefHandle, false);
     }
@@ -497,6 +511,11 @@ DisplayManager::DisplayManager()
     m_maxBrightness = DEFAULT_BRIGHTNESS;
 
 #endif
+
+    // The display counts as off here, so this only asks the panel whether
+    // it has the gesture; the setting reaches it when the display next goes
+    // off (see armWakeGesture).
+    armWakeGesture ();
 
     m_currentState->enter(DisplayStateOff, DisplayEventApiOn, NULL); // initializing state
     m_activity->start (m_activityTimeout);
@@ -1840,6 +1859,8 @@ Get display properties.
 \li maximumBrightness
 \li onWhenConnected
 \li proximityEnabled
+\li tapToWake
+\li tapToWakeSupported (read only: whether this device's touch panel has a wake gesture)
 
 \subsection com_palm_display_control_get_property_returns Returns:
 \code
@@ -1992,6 +2013,16 @@ bool DisplayManager::controlGetProperty(LSHandle *sh, LSMessage *message, void *
             result = true;
             json_object_object_add(reply, "proximityEnabled", json_object_new_boolean(dm->m_proximityCount > 0));
         }
+        else if (0 == strcmp (property, "tapToWake"))
+        {
+            result = true;
+            json_object_object_add(reply, "tapToWake", json_object_new_boolean(dm->m_tapToWake));
+        }
+        else if (0 == strcmp (property, "tapToWakeSupported"))
+        {
+            result = true;
+            json_object_object_add(reply, "tapToWakeSupported", json_object_new_boolean(dm->m_tapToWakeSupported));
+        }
     }
 
 done:
@@ -2044,7 +2075,8 @@ Set display properties.
     "timeout": integer,
     "onWhenConnected": boolean,
     "maximumBrightness": integer,
-    "proximityEnabled": boolean
+    "proximityEnabled": boolean,
+    "tapToWake": boolean
 }
 \endcode
 
@@ -2055,6 +2087,7 @@ Set display properties.
 \param onWhenConnected Should the display remain on while any charger (USB, wall or dock) is connected to the device.
 \param maximumBrightness Display maximum brightness.
 \param proximityEnabled Toggle proximity sensor. Requires \e client parameter to be set.
+\param tapToWake Light the display at a double tap on it while it is off. Refused where getProperty says tapToWakeSupported is false.
 
 \subsection com_palm_display_control_set_property_returns Returns:
 \code
@@ -2095,10 +2128,10 @@ bool DisplayManager::controlSetProperty(LSHandle *sh, LSMessage *message, void *
     LSError lserror;
     LSErrorInit(&lserror);
 
-    // {"requestBlock": boolean, "client": string, "powerKeyBlock": boolean, "timeout": integer, "onWhenConnected": boolean, "maximumBrightness": integer, "proximityEnabled": boolean, }
+    // {"requestBlock": boolean, "client": string, "powerKeyBlock": boolean, "timeout": integer, "onWhenConnected": boolean, "maximumBrightness": integer, "proximityEnabled": boolean, "tapToWake": boolean }
     VALIDATE_SCHEMA_AND_RETURN(sh,
                                message,
-                               SCHEMA_7(REQUIRED(requestBlock, boolean), REQUIRED(client, string), REQUIRED(powerKeyBlock, boolean), REQUIRED(timeout, integer), REQUIRED(onWhenConnected, boolean), REQUIRED(maximumBrightness, integer), REQUIRED(proximityEnabled, boolean)));
+                               SCHEMA_8(REQUIRED(requestBlock, boolean), REQUIRED(client, string), REQUIRED(powerKeyBlock, boolean), REQUIRED(timeout, integer), REQUIRED(onWhenConnected, boolean), REQUIRED(maximumBrightness, integer), REQUIRED(proximityEnabled, boolean), REQUIRED(tapToWake, boolean)));
 
     bool result = false;
     const char* str = LSMessageGetPayload(message);
@@ -2259,6 +2292,31 @@ bool DisplayManager::controlSetProperty(LSHandle *sh, LSMessage *message, void *
         if(!result) {
             errorCode = 54;
             errorText = "failed to store maximumBrightness in preferences";
+            goto done;
+        }
+    }
+
+    label = json_object_object_get(root, "tapToWake");
+    if (label)
+    {
+        if (!json_object_is_type(label, json_type_boolean)) {
+            errorCode = 55;
+            errorText = "'tapToWake' must be a boolean";
+            result = false;
+            goto done;
+        }
+        // Switching it off is always fine; switching it on needs a panel
+        // that has the gesture.
+        if (json_object_get_boolean(label) && !dm->m_tapToWakeSupported) {
+            errorCode = 56;
+            errorText = "'tapToWake' is not supported on this device";
+            result = false;
+            goto done;
+        }
+        result = dm->setTapToWake (json_object_get_boolean(label));
+        if (!result) {
+            errorCode = 57;
+            errorText = "failed to store tapToWake in preferences";
             goto done;
         }
     }
@@ -3013,6 +3071,11 @@ DisplayManager::~DisplayManager()
         delete m_bannerWakeTimer;
         m_bannerWakeTimer = NULL;
     }
+    if (m_wakeProximityTimer) {
+        m_wakeProximityTimer->stop();
+        delete m_wakeProximityTimer;
+        m_wakeProximityTimer = NULL;
+    }
     if (m_compositorTimer) {
         m_compositorTimer->stop();
         delete m_compositorTimer;
@@ -3412,19 +3475,236 @@ void DisplayManager::setTouchpanelMode (bool active)
     InputControl* ic = HostBase::instance()->getInputControlTouchpanel();
     if (NULL != ic)
     {
-        if (active) {
-            g_message ("%s: Setting nyx touchpanel mode to %d", __PRETTY_FUNCTION__, NYX_TOUCHPANEL_MODE_VIRTUAL_KEYBOARD);
-            err = nyx_touchpanel_set_mode (ic->getHandle(), NYX_TOUCHPANEL_MODE_VIRTUAL_KEYBOARD);
-        }
-        else  {
-            g_message ("%s: Setting nyx touchpanel mode to %d", __PRETTY_FUNCTION__, NYX_TOUCHPANEL_MODE_DEFAULT);
-            err = nyx_touchpanel_set_mode (ic->getHandle(), NYX_TOUCHPANEL_MODE_DEFAULT);
-        }
+        // The mode is a mask and the wake gesture is a bit of it: setting the
+        // keyboard mode alone would disarm the gesture.
+        g_message ("%s: Setting nyx touchpanel mode to %d", __PRETTY_FUNCTION__, touchpanelModeMask(active));
+        err = nyx_touchpanel_set_mode (ic->getHandle(), touchpanelModeMask(active));
        if (err) {
            g_warning("%s: failed to set Touchpanel mode !", __PRETTY_FUNCTION__);
        }
     }
+#else
+    Q_UNUSED(active);
 #endif
+}
+
+int32_t DisplayManager::touchpanelModeMask(bool keyboard) const
+{
+    int32_t mask = keyboard ? NYX_TOUCHPANEL_MODE_VIRTUAL_KEYBOARD
+                            : NYX_TOUCHPANEL_MODE_DEFAULT;
+    if (m_wakeGestureArmed)
+        mask |= NYX_TOUCHPANEL_MODE_WAKE_GESTURE;
+    return mask;
+}
+
+/*
+ * Double tap to wake.
+ *
+ * The touch controller detects the double tap itself, in the low-power mode
+ * it stays in while the display is off, and its kernel driver reports it as a
+ * key. nyx's touchpanel module knows the driver's switch for it and which key
+ * that is (nyx.conf, [module.touchpanel] wake_gesture_*), arms it when the
+ * mode mask has NYX_TOUCHPANEL_MODE_WAKE_GESTURE and hands the gesture on as
+ * a touch event whose gestureKey is KEY_WAKEUP; InputEventMonitor brings that
+ * to handleWakeGesture().
+ *
+ * A module whose device has no such switch answers NYX_ERROR_NOT_IMPLEMENTED,
+ * and that is all "supported" means here.
+ *
+ * The switch is only written while the display is on. Drivers read it once
+ * when the panel goes to sleep and again when it wakes, and take it for
+ * unchanged in between: ft5435_ts (Xiaomi Mi A1) pairs enable_irq with
+ * disable_irq that way, and a switch flipped while the panel sleeps leaves
+ * its interrupt disabled until a reboot, touch and all. So a setting changed
+ * with the display off, or found at start, is written when the display next
+ * goes off, just before the panel is put to sleep; a driver that boots armed
+ * reports until then, and handleWakeGesture ignores it.
+ */
+void DisplayManager::armWakeGesture ()
+{
+    bool supported = false;
+
+#if defined(HAS_NYX)
+    InputControl* ic = HostBase::instance()->getInputControlTouchpanel();
+    if (NULL != ic && NULL != ic->getHandle())
+    {
+        int32_t mode = 0;
+        supported = (NYX_ERROR_NONE == nyx_touchpanel_get_mode (ic->getHandle(), &mode));
+
+        if (supported && m_displayOn)
+        {
+            const bool wasArmed = m_wakeGestureArmed;
+            m_wakeGestureArmed = m_tapToWake;
+            nyx_error_t err = nyx_touchpanel_set_mode (ic->getHandle(), touchpanelModeMask(m_activeTouchpanel));
+            if (NYX_ERROR_NONE != err)
+            {
+                m_wakeGestureArmed = wasArmed;
+                g_warning ("%s: the touch panel did not take the wake gesture setting (nyx error %d)",
+                           __PRETTY_FUNCTION__, (int) err);
+            }
+        }
+    }
+#endif
+
+    if (supported != m_tapToWakeSupported)
+        g_message ("%s: the touch panel's wake gesture is %s", __PRETTY_FUNCTION__,
+                   supported ? "available" : "not available");
+
+    m_tapToWakeSupported = supported;
+}
+
+bool DisplayManager::setTapToWake (bool enable, bool save)
+{
+    bool result = true;
+    const bool changed = (enable != m_tapToWake);
+
+    m_tapToWake = enable;
+    armWakeGesture ();
+
+    if (!enable)
+        endWakeProximityCheck ();
+
+    if (changed)
+    {
+        LSError lserror;
+        LSErrorInit (&lserror);
+        gchar *payload = g_strdup_printf ("{\"returnValue\":true,\"subscribed\":true,\"tapToWake\":%s}",
+                                          m_tapToWake ? "true" : "false");
+        if (!LSSubscriptionReply (m_service, "/control/getProperty", payload, &lserror))
+        {
+            LSErrorPrint (&lserror, stderr);
+            LSErrorFree (&lserror);
+        }
+        g_free (payload);
+    }
+
+    if (save)
+    {
+        LSError lserror;
+        LSErrorInit (&lserror);
+        gchar *payload = g_strdup_printf ("{\"appId\":\"com.palm.display\",\"key\":\"tapToWake\",\"value\":{\"tapToWake\":%s}}",
+                                          m_tapToWake ? "true" : "false");
+        result = LSCallOneReply (m_service, URI_PREFS_SET, payload, NULL, NULL, NULL, &lserror);
+        g_free (payload);
+        if (!result)
+        {
+            LSErrorPrint (&lserror, stderr);
+            LSErrorFree (&lserror);
+        }
+    }
+
+    return result;
+}
+
+/* How long a wake gesture waits for the proximity sensor's first reading.
+ * sensorfw sends the current value when the sensor starts; a sensor that has
+ * not said anything by then is taken as clear, so that a device without a
+ * working one still wakes. */
+#define WAKE_PROXIMITY_TIMEOUT_MS 600
+
+void DisplayManager::handleWakeGesture ()
+{
+    const DisplayState state = currentState();
+
+    g_message ("%s: wake gesture from the touch panel (state %d, tap to wake %s)",
+               __PRETTY_FUNCTION__, (int) state, m_tapToWake ? "on" : "off");
+
+    // A driver that reports the gesture although it was disarmed.
+    if (!m_tapToWake)
+        return;
+
+    // Only an off display is woken. Off on a call is the phone at the ear,
+    // where the proximity sensor owns the display and a cheek must not.
+    if (state != DisplayStateOff && state != DisplayStateOffSuspended)
+        return;
+
+    if (m_wakeGesturePending)
+        return;
+
+    // The sensor a call holds is already running: its reading is current.
+    if (m_proximityEnabled)
+    {
+        if (m_proximityActivated)
+            g_message ("%s: proximity sensor covered, ignoring the wake gesture", __PRETTY_FUNCTION__);
+        else
+            wakeFromGesture ();
+        return;
+    }
+
+    // Otherwise ask it, so that a pocket or a bag does not light the display.
+    if (NULL == m_wakeProximitySensor)
+    {
+        m_wakeProximitySensor = new QProximitySensor(this);
+        connect(m_wakeProximitySensor, SIGNAL(readingChanged()),
+                this, SLOT(slotWakeProximityChanged()));
+    }
+
+    if (!m_wakeProximitySensor->start())
+    {
+        // No proximity sensor on this device: nothing to check against.
+        wakeFromGesture ();
+        return;
+    }
+
+    m_wakeGesturePending = true;
+    m_wakeProximityTimer->start (WAKE_PROXIMITY_TIMEOUT_MS);
+}
+
+void DisplayManager::slotWakeProximityChanged ()
+{
+    if (!m_wakeGesturePending || NULL == m_wakeProximitySensor)
+        return;
+
+    QProximityReading* reading = m_wakeProximitySensor->reading();
+    if (NULL == reading)
+        return;
+
+    const bool covered = reading->close();
+    endWakeProximityCheck ();
+
+    if (covered)
+        g_message ("%s: proximity sensor covered, ignoring the wake gesture", __PRETTY_FUNCTION__);
+    else
+        wakeFromGesture ();
+}
+
+bool DisplayManager::wakeProximityTimeout ()
+{
+    if (m_wakeGesturePending)
+    {
+        g_message ("%s: no proximity reading in %d ms, taking it as clear", __PRETTY_FUNCTION__,
+                   WAKE_PROXIMITY_TIMEOUT_MS);
+        endWakeProximityCheck ();
+        wakeFromGesture ();
+    }
+    return false;
+}
+
+void DisplayManager::endWakeProximityCheck ()
+{
+    m_wakeGesturePending = false;
+
+    if (m_wakeProximityTimer && m_wakeProximityTimer->running())
+        m_wakeProximityTimer->stop ();
+
+    if (NULL != m_wakeProximitySensor)
+        m_wakeProximitySensor->stop ();
+}
+
+void DisplayManager::wakeFromGesture ()
+{
+    const DisplayState state = currentState();
+
+    // The display may have come on, or a call begun, while the sensor was asked.
+    if (state != DisplayStateOff && state != DisplayStateOffSuspended)
+        return;
+
+    g_message ("%s: wake gesture, switching the display on", __PRETTY_FUNCTION__);
+
+    // What the power key does to an off display: on, or the lock screen, or
+    // the dock; and a suspended device is resumed first.
+    userTookDisplay ();
+    m_currentState->handleEvent (DisplayEventPowerKeyPress);
 }
 
 
@@ -4556,6 +4836,13 @@ void DisplayManager::displayOff()
     bool wasDisplayOnBefore = m_displayOn;
     g_message("%s", __PRETTY_FUNCTION__);
 
+    // The one moment the wake gesture setting is brought to the panel
+    // unasked: it is still awake, and about to be put to sleep. Also when
+    // the setting did not change, as a driver may drop it over a resume or
+    // a firmware reload.
+    if (wasDisplayOnBefore)
+        armWakeGesture ();
+
     m_displayOn = false;
 
     if (wasDisplayOnBefore)
@@ -4611,7 +4898,9 @@ bool DisplayManager::allowSuspend()
     // allow suspend when state is off, the backlight is really off and the
     // panel has been powered down (or the compositor wait has expired), so
     // the kernel does not have to blank/unblank the panel on every attempt.
-    return currentState() == DisplayStateOff && !m_backlightIsOn && !m_compositorDisplayOn;
+    // ... and no wake gesture is waiting for the proximity sensor's verdict.
+    return currentState() == DisplayStateOff && !m_backlightIsOn && !m_compositorDisplayOn
+        && !m_wakeGesturePending;
 }
 
 

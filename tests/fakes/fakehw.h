@@ -50,6 +50,19 @@ size_t queuedKeys();
 // without one fails nyx_device_get_event_source().
 void setEventSource(nyx_device_type_t type, int fd);
 
+// Touchpanel events for the daemon to read, one item each: a touch, or the
+// panel's wake gesture (an item with no touch, only gestureKey KEY_WAKEUP).
+void queueTouch();
+void queueWakeGesture();
+size_t queuedTouches();
+
+// What the touchpanel module answers nyx_touchpanel_set_mode() with
+// (NYX_ERROR_NOT_IMPLEMENTED on a device with no wake gesture), the mask it
+// was last given (-1: never) and how often it was set.
+void setTouchpanelModeResult(nyx_error_t result);
+int32_t touchpanelMode();
+int touchpanelModeWrites();
+
 // luna-prefs: com.palm.display's stored values, as JSON text.
 void setAppPref(const std::string& key, const std::string& json);
 void clearAppPrefs();

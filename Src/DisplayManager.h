@@ -115,6 +115,7 @@ public:
 
     void handleDisplayEvent(DisplayEvent event);
     void handleTouchEvent();
+    void handleWakeGesture();
 
     /*! \brief The user did something that should keep the display awake.
      *
@@ -213,6 +214,7 @@ public:
     int lastInternalEvent() const;
 
     bool setMaximumBrightness (int maxBrightness, bool save=true);
+    bool setTapToWake (bool enable, bool save=true);
     int  getMaximumBrightness () { return m_maxBrightness; }
 
     void unlock();
@@ -286,6 +288,20 @@ private:
      * the only one that works on hybris devices. Created on the first
      * proximityOn() so a device that never takes a call never opens it. */
     QProximitySensor*      m_proximitySensor;
+
+    /* Double tap to wake: the touch panel's own wake gesture, armed through
+     * nyx (NYX_TOUCHPANEL_MODE_WAKE_GESTURE). m_tapToWake is the user's
+     * setting; m_tapToWakeSupported is whether this device's panel has the
+     * gesture; m_wakeGestureArmed is what the panel was last told, which lags
+     * the setting while the display is off (see armWakeGesture).
+     * A gesture is checked against the proximity sensor before it lights the
+     * display, with a sensor of its own that runs only for that check. */
+    bool                   m_tapToWake;
+    bool                   m_tapToWakeSupported;
+    bool                   m_wakeGestureArmed;
+    bool                   m_wakeGesturePending;
+    QProximitySensor*      m_wakeProximitySensor;
+    Timer<DisplayManager>* m_wakeProximityTimer;
 
     LSMessageToken         m_calbackOnToken;
     LSMessageToken         m_calbackOffToken;
@@ -367,6 +383,11 @@ private:
     bool slider();
     bool alertTimerCallback();
     bool bannerWakeCallback();
+    int32_t touchpanelModeMask(bool keyboard) const;
+    void armWakeGesture();
+    void wakeFromGesture();
+    void endWakeProximityCheck();
+    bool wakeProximityTimeout();
     int  alertRestoreState() const;
     bool updateTimeout(int timeoutInMs);
     bool setTimeout (int timeout);
@@ -454,6 +475,7 @@ private Q_SLOTS:
     void slotAirplaneModeChanged(bool change);
     void slotPostMaximumBrightness(int brightness);
     void slotProximityChanged();
+    void slotWakeProximityChanged();
 
 Q_SIGNALS:
 

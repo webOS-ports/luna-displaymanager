@@ -23,6 +23,8 @@
 #include <json.h>
 
 #include <cstring>
+
+#include <linux/input.h>
 #include <deque>
 #include <map>
 #include <memory>
@@ -56,6 +58,12 @@ struct State {
     std::deque<std::unique_ptr<nyx_device>> devices;
     std::deque<nyx_event> keys;
     nyx_event current = {};
+    std::deque<nyx_touchpanel_event_item_t> touches;
+    nyx_touchpanel_event_item_t currentTouch = {};
+    nyx_event touchEvent = {};   // its address is the touchpanel event handle
+    nyx_error_t touchpanelModeResult = NYX_ERROR_NONE;
+    int32_t touchpanelMode = -1;
+    int touchpanelModeWrites = 0;
     std::map<nyx_device_type_t, int> eventSources;
 };
 
@@ -83,6 +91,24 @@ size_t queuedKeys() { return state().keys.size(); }
 
 void setEventSource(nyx_device_type_t type, int fd) { state().eventSources[type] = fd; }
 
+namespace {
+void queueItem(nyx_touchpanel_state_t touchState, int32_t gestureKey)
+{
+    nyx_touchpanel_event_item_t item = {};
+    item.state = touchState;
+    item.gestureKey = gestureKey;
+    state().touches.push_back(item);
+}
+} // namespace
+
+void queueTouch() { queueItem(NYX_TOUCHPANEL_STATE_DOWN, -1); }
+void queueWakeGesture() { queueItem(NYX_TOUCHPANEL_STATE_UNDEFINED, KEY_WAKEUP); }
+size_t queuedTouches() { return state().touches.size(); }
+
+void setTouchpanelModeResult(nyx_error_t result) { state().touchpanelModeResult = result; }
+int32_t touchpanelMode() { return state().touchpanelMode; }
+int touchpanelModeWrites() { return state().touchpanelModeWrites; }
+
 void setAppPref(const std::string& key, const std::string& json) { state().appPrefs[key] = json; }
 void clearAppPrefs() { state().appPrefs.clear(); }
 
@@ -95,6 +121,10 @@ void reset()
     s.latitude = s.longitude = 0;
     s.appPrefs.clear();
     s.keys.clear();
+    s.touches.clear();
+    s.touchpanelModeResult = NYX_ERROR_NONE;
+    s.touchpanelMode = -1;
+    s.touchpanelModeWrites = 0;
     s.eventSources.clear();
 }
 
@@ -140,15 +170,24 @@ nyx_error_t nyx_device_get_event_source(nyx_device_handle_t handle, int32_t* sou
     return NYX_ERROR_NONE;
 }
 
-// Only the keys device has events: the ones a test queued, one at a time.
+// The keys device and the touchpanel have events: the ones a test queued, one
+// at a time.
 nyx_error_t nyx_device_get_event(nyx_device_handle_t handle, nyx_event_handle_t* event_out_ptr)
 {
     if (!event_out_ptr)
         return NYX_ERROR_INVALID_VALUE;
     *event_out_ptr = nullptr;
-    if (!handle || handle->type != NYX_DEVICE_KEYS)
+    if (!handle || (handle->type != NYX_DEVICE_KEYS && handle->type != NYX_DEVICE_TOUCHPANEL))
         return NYX_ERROR_DEVICE_UNAVAILABLE;
     State& s = state();
+    if (handle->type == NYX_DEVICE_TOUCHPANEL) {
+        if (s.touches.empty())
+            return NYX_ERROR_NONE;
+        s.currentTouch = s.touches.front();
+        s.touches.pop_front();
+        *event_out_ptr = &s.touchEvent;
+        return NYX_ERROR_NONE;
+    }
     if (s.keys.empty())
         return NYX_ERROR_NONE;
     s.current = s.keys.front();
@@ -274,8 +313,22 @@ nyx_error_t nyx_sensor_bearing_set_location(nyx_device_handle_t handle, const ny
 nyx_error_t nyx_touchpanel_set_mode(nyx_device_handle_t handle, int32_t mode_mask)
 {
     (void)handle;
-    (void)mode_mask;
-    return NYX_ERROR_NONE;
+    State& s = state();
+    s.touchpanelModeWrites++;
+    if (s.touchpanelModeResult == NYX_ERROR_NONE)
+        s.touchpanelMode = mode_mask;
+    return s.touchpanelModeResult;
+}
+
+// As the touchpanel module: the mode it holds where it has the wake gesture,
+// NYX_ERROR_NOT_IMPLEMENTED where it has not; reading it writes nothing.
+nyx_error_t nyx_touchpanel_get_mode(nyx_device_handle_t handle, int32_t* mode_mask_out)
+{
+    (void)handle;
+    State& s = state();
+    if (s.touchpanelModeResult == NYX_ERROR_NONE && mode_mask_out)
+        *mode_mask_out = s.touchpanelMode < 0 ? 0 : s.touchpanelMode;
+    return s.touchpanelModeResult;
 }
 
 nyx_error_t nyx_keys_event_get_key(nyx_event_handle_t handle, int32_t* key_out_ptr)
@@ -321,12 +374,15 @@ NO_EVENT(nyx_sensor_shake_event_get_item, nyx_sensor_shake_event_item_t*)
 nyx_error_t nyx_touchpanel_event_get_touches(nyx_event_handle_t handle, nyx_touchpanel_event_item_t** touches_out_ptr,
                                              int32_t* count_out_ptr)
 {
-    (void)handle;
     if (touches_out_ptr)
         *touches_out_ptr = nullptr;
     if (count_out_ptr)
         *count_out_ptr = 0;
-    return NYX_ERROR_DEVICE_UNAVAILABLE;
+    if (handle != &state().touchEvent || !touches_out_ptr || !count_out_ptr)
+        return NYX_ERROR_DEVICE_UNAVAILABLE;
+    *touches_out_ptr = &state().currentTouch;
+    *count_out_ptr = 1;
+    return NYX_ERROR_NONE;
 }
 
 /* ---- luna-prefs --------------------------------------------------------- */

@@ -37,6 +37,11 @@ struct DisplayManagerTestPeer {
     static void setOnWhenConnected(DisplayManager* dm, bool on) { dm->m_onWhenConnected = on; }
     static DisplayState state(DisplayManager* dm) { return dm->currentState(); }
     static bool backlightOn(DisplayManager* dm) { return dm->m_backlightIsOn; }
+    static bool wakeGesturePending(DisplayManager* dm) { return dm->m_wakeGesturePending; }
+    static bool allowSuspend(DisplayManager* dm) { return dm->allowSuspend(); }
+    // What the main loop would do when the proximity sensor stays silent.
+    static void fireWakeProximityTimeout(DisplayManager* dm) { dm->wakeProximityTimeout(); }
+    static void suspended(DisplayManager* dm, bool s) { dm->setSuspended(s); }
     static void requestCurrentLocation(DisplayManager* dm) { dm->requestCurrentLocation(); }
     static int32_t alertState(DisplayManager* dm) { return dm->m_alertState; }
     static bool alertTimerRunning(DisplayManager* dm) { return dm->m_alertTimer->running(); }

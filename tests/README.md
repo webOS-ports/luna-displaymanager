@@ -22,8 +22,9 @@ there on the build host:
   came up (`setServiceUp`), calls the daemon's methods as a client
   (`callMethod`) and makes a client go away (`dropSubscriber`, which runs
   the subscription cancel function once per message, as ls2 does).
-- `fakes/fakehw.cpp`: nyx (records the backlight levels and the compass
-  location, and hands out key events a test queues on the keys device) and
+- `fakes/fakehw.cpp`: nyx (records the backlight levels, the compass
+  location and the touchpanel mode, and hands out the key and touchpanel
+  events a test queues) and
   luna-prefs (an in-memory store).
 - `fakes/fakehost.cpp`: the HostBase the tests run on. It stands in front of
   the real HostArm and hands on its input and LED controls, except that a
@@ -50,6 +51,7 @@ getCachedPosition, audiod's getStatus.
 | `test_als.cpp` | with no nyx ALS (Halium) the light sensor's lux comes from Qt's QLightSensor, through the same averaging and cover-glass correction as nyx's, and the sensor follows the display, and a sensor that goes quiet (Android reports light only on change) has its last lux counted on until the next reading; Qt's light levels only when there is no lux backend. Qt's backends are stood in for by ones registered in the test |
 | `test_keys.cpp` | the power key from the nyx keys device switches the display off and on, with and without a backlight controller; a standard key whose code is the power key's number (KEY_2) is not the power key; the keys and the touchpanel are set up independently, so one that cannot be read leaves the other watched |
 | `test_unlock.cpp` | with a passcode set, `setLockStatus` and `setState` "unlock" only with a token that `consumeUnlockToken` honours (`{"returnValue":true,"valid":true}` and nothing else), answered after it; refused without one, before authmanager has answered, for a caller with no name, and when a lock came in between; no token needed without a passcode (also under a pending policy); "lock" needs nothing; a pending unlock cancelled on teardown; `com.palm.display` holding `auth.unlocktoken` |
+| `test_wake.cpp` | double tap to wake: the touch panel is told the stored `tapToWake` through nyx when the display goes off, never while it is off (a setting changed then waits for the next display off) and again at every display off; `setProperty` arms on a lit display, stores and tells subscribers, refused where the panel has no wake gesture (`tapToWakeSupported`); the gesture lights an off or suspended display only once the proximity sensor says clear (or stays silent, or is absent), never when covered, with the setting off, on a lit display or while a call holds the display off; an ordinary touch is not the gesture; no suspend while the sensor is asked. The proximity sensor is a Qt Sensors backend registered in the test |
 
 Build and run on the host:
 
