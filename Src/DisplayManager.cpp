@@ -238,6 +238,8 @@ DisplayManager::DisplayManager()
     , m_wakeGestureArmed(false)
     , m_wakeGesturePending(false)
     , m_wakeProximitySensor(NULL)
+    , m_wakeProximityReadings(0)
+    , m_wakeProximityCovered(false)
     , m_wakeProximityTimer(new Timer<DisplayManager>(HostBase::instance()->masterTimer(), this, &DisplayManager::wakeProximityTimeout))
     , m_calbackOnToken(0)
     , m_calbackOffToken(0)
@@ -3596,11 +3598,18 @@ bool DisplayManager::setTapToWake (bool enable, bool save)
     return result;
 }
 
-/* How long a wake gesture waits for the proximity sensor's first reading.
- * sensorfw sends the current value when the sensor starts; a sensor that has
- * not said anything by then is taken as clear, so that a device without a
- * working one still wakes. */
-#define WAKE_PROXIMITY_TIMEOUT_MS 600
+/* How long a wake gesture listens to the proximity sensor before it decides.
+ *
+ * The sensor is started for the check, and what it says first cannot be
+ * trusted. sensorfw's hybris adaptor sends "far" as a placeholder when it
+ * has no value yet, and the sensors themselves need a moment after a start:
+ * a covered Titan Pocket says far at 20 ms and near at up to 365 ms, a
+ * covered Nexus 5 far at 112 ms and near at 350 ms, a covered Galaxy A3
+ * near, far, near within 10 ms. So every reading inside this window is only
+ * noted, and the last one counts when it ends. A sensor that has said
+ * nothing by then is taken as clear, as is a device without one, so that
+ * the display still wakes there. */
+#define WAKE_PROXIMITY_SETTLE_MS 500
 
 void DisplayManager::handleWakeGesture ()
 {
@@ -3639,15 +3648,23 @@ void DisplayManager::handleWakeGesture ()
                 this, SLOT(slotWakeProximityChanged()));
     }
 
+
+    m_wakeProximityReadings = 0;
+    m_wakeProximityCovered = false;
+
+    // Pending before the sensor starts: sensorfw hands over the value it has
+    // from inside start(), and on some devices that is the only reading.
+    m_wakeGesturePending = true;
+
     if (!m_wakeProximitySensor->start())
     {
         // No proximity sensor on this device: nothing to check against.
+        m_wakeGesturePending = false;
         wakeFromGesture ();
         return;
     }
 
-    m_wakeGesturePending = true;
-    m_wakeProximityTimer->start (WAKE_PROXIMITY_TIMEOUT_MS);
+    m_wakeProximityTimer->start (WAKE_PROXIMITY_SETTLE_MS);
 }
 
 void DisplayManager::slotWakeProximityChanged ()
@@ -3659,23 +3676,34 @@ void DisplayManager::slotWakeProximityChanged ()
     if (NULL == reading)
         return;
 
-    const bool covered = reading->close();
-    endWakeProximityCheck ();
-
-    if (covered)
-        g_message ("%s: proximity sensor covered, ignoring the wake gesture", __PRETTY_FUNCTION__);
-    else
-        wakeFromGesture ();
+    // Noted, not acted on: see WAKE_PROXIMITY_SETTLE_MS.
+    m_wakeProximityCovered = reading->close();
+    m_wakeProximityReadings++;
+    g_message ("%s: proximity reading %d: %s", __PRETTY_FUNCTION__, m_wakeProximityReadings,
+               m_wakeProximityCovered ? "covered" : "clear");
 }
 
 bool DisplayManager::wakeProximityTimeout ()
 {
     if (m_wakeGesturePending)
     {
-        g_message ("%s: no proximity reading in %d ms, taking it as clear", __PRETTY_FUNCTION__,
-                   WAKE_PROXIMITY_TIMEOUT_MS);
+        const bool covered = m_wakeProximityCovered;
+        const int readings = m_wakeProximityReadings;
+
         endWakeProximityCheck ();
-        wakeFromGesture ();
+
+        if (covered)
+        {
+            g_message ("%s: proximity sensor covered (%d readings), ignoring the wake gesture",
+                       __PRETTY_FUNCTION__, readings);
+        }
+        else
+        {
+            if (0 == readings)
+                g_message ("%s: no proximity reading in %d ms, taking it as clear", __PRETTY_FUNCTION__,
+                           WAKE_PROXIMITY_SETTLE_MS);
+            wakeFromGesture ();
+        }
     }
     return false;
 }

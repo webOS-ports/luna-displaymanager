@@ -301,6 +301,8 @@ private:
     bool                   m_wakeGestureArmed;
     bool                   m_wakeGesturePending;
     QProximitySensor*      m_wakeProximitySensor;
+    int                    m_wakeProximityReadings;   // since the check began
+    bool                   m_wakeProximityCovered;    // what the last of them said
     Timer<DisplayManager>* m_wakeProximityTimer;
 
     LSMessageToken         m_calbackOnToken;
