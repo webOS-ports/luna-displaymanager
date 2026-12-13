@@ -76,6 +76,7 @@
 #define DISPLAY_EVENT_ACTIVE      7
 #define DISPLAY_EVENT_INACTIVE    8
 #define DISPLAY_EVENT_DOCKMODE    9
+#define DISPLAY_EVENT_GLANCE_TICK 10
 
 #define CHARGER_NONE              0
 #define CHARGER_USB               1
@@ -415,6 +416,23 @@ private:
     void glanceRefused ();
     void refreshGlance (const char *why);
     bool glanceTimeoutFired ();
+    /* [Display] GlanceDozeSuspend: the panel holds its frame in the glance
+     * ("dozeSuspend") instead of refreshing it ("doze"). */
+    bool                   m_glanceDozeSuspend;
+    void setGlanceShown (bool shown);
+    /* The glance's clock: at each minute while the glance is up, the device
+     * is woken (a timerfd on CLOCK_REALTIME_ALARM, absolute, cancelled by a
+     * change of the clock), subscribers hear "glanceTick", and suspend waits
+     * GLANCE_TICK_AWAKE_MS for the shell to draw. */
+    int                    m_glanceTickFd;
+    guint                  m_glanceTickSource;
+    bool                   m_glanceTickArmed;
+    guint                  m_glanceTickAwake;
+    void armGlanceTick ();
+    void disarmGlanceTick ();
+    void glanceTicked ();
+    static gboolean glanceTickReady (gint fd, GIOCondition condition, gpointer ctx);
+    static gboolean glanceTickAwakeOver (gpointer ctx);
 
     bool m_powerKeyPressEventScheduled;
 

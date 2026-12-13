@@ -60,6 +60,31 @@ struct DisplayManagerTestPeer {
         return dm->m_glanceAlarmFd >= 0 && timerfd_settime(dm->m_glanceAlarmFd, 0, &spec, NULL) == 0;
     }
     static void setGlanceMinBattery(DisplayManager* dm, int p) { dm->m_glanceMinBattery = p; }
+    static void setGlanceDozeSuspend(DisplayManager* dm, bool s) { dm->m_glanceDozeSuspend = s; }
+    static bool glanceTickArmed(DisplayManager* dm) { return dm->m_glanceTickArmed; }
+    static bool glanceTickAwake(DisplayManager* dm) { return dm->m_glanceTickAwake != 0; }
+    static void fireGlanceTick(DisplayManager* dm) { dm->glanceTicked(); }
+    static void endGlanceTickAwake(DisplayManager* dm)
+    {
+        g_source_remove(dm->m_glanceTickAwake);
+        DisplayManager::glanceTickAwakeOver(dm);
+    }
+    // Seconds until the next tick as the kernel has it, or -1.
+    static long glanceTickDueIn(DisplayManager* dm)
+    {
+        struct itimerspec spec = {};
+        if (dm->m_glanceTickFd < 0 || timerfd_gettime(dm->m_glanceTickFd, &spec) < 0)
+            return -1;
+        return spec.it_value.tv_sec + (spec.it_value.tv_nsec ? 1 : 0);
+    }
+    // The tick as the kernel would deliver it, through the timerfd, in ms.
+    static bool armGlanceTickMs(DisplayManager* dm, long ms)
+    {
+        struct itimerspec spec = {};
+        spec.it_value.tv_sec = ms / 1000;
+        spec.it_value.tv_nsec = (ms % 1000) * 1000000L;
+        return dm->m_glanceTickFd >= 0 && timerfd_settime(dm->m_glanceTickFd, 0, &spec, NULL) == 0;
+    }
     // As if the sensor had been running for its settling time already.
     static void wakeProximitySettled(DisplayManager* dm) { dm->m_wakeProximitySince -= G_USEC_PER_SEC; }
     static void suspended(DisplayManager* dm, bool s) { dm->setSuspended(s); }

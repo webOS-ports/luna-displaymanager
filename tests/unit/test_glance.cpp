@@ -143,6 +143,18 @@ protected:
         EXPECT_EQ(1, boolField(off[0], "glance"));
     }
 
+    // The glanceTick events posted on the public status since the records
+    // were cleared: the shell subscribes there.
+    size_t glanceTickPosts()
+    {
+        size_t n = 0;
+        for (const auto& p : fakebus::posts())
+            if (p.category == "/" && p.method == "status"
+                    && p.payload == "{\"returnValue\":true,\"event\":\"glanceTick\"}")
+                n++;
+        return n;
+    }
+
     // The setting as the daemon finds it stored at start-up.
     virtual bool glanceStored() const { return true; }
 
@@ -572,5 +584,99 @@ TEST_F(GlanceTest, NoBatteryLimitWhenTheMachineSetsNone)
     Peer::setGlanceMinBattery(dm, 0);
     glanceUp();
     fakebus::emitSignal(kPower, "batteryStatus", battery(1));
+    EXPECT_TRUE(Peer::glanceShown(dm));
+}
+
+/* ---- the glance's clock ------------------------------------------------ */
+
+// With the glance up, the next minute is set on the clock: due within the
+// minute, never later.
+TEST_F(GlanceTest, GlanceUpSetsTheClockForTheNextMinute)
+{
+    glanceUp();
+    EXPECT_TRUE(Peer::glanceTickArmed(dm));
+    const long dueIn = Peer::glanceTickDueIn(dm);
+    EXPECT_GT(dueIn, 0);
+    EXPECT_LE(dueIn, 60);
+}
+
+// A tick tells the shell, holds off suspend for it to draw, and sets the
+// next one.
+TEST_F(GlanceTest, TickTellsTheShellAndWaitsForItToDraw)
+{
+    glanceUp();
+    ASSERT_TRUE(Peer::allowSuspend(dm));
+
+    Peer::fireGlanceTick(dm);
+
+    EXPECT_EQ(1u, glanceTickPosts());
+    EXPECT_TRUE(Peer::glanceTickAwake(dm));
+    EXPECT_FALSE(Peer::allowSuspend(dm));
+    EXPECT_TRUE(Peer::glanceTickArmed(dm));
+
+    Peer::endGlanceTickAwake(dm);
+    EXPECT_TRUE(Peer::allowSuspend(dm));
+}
+
+TEST_F(GlanceTest, TickComesThroughTheAlarmTimer)
+{
+    glanceUp();
+    ASSERT_TRUE(Peer::armGlanceTickMs(dm, 20));
+
+    const gint64 until = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
+    while (glanceTickPosts() == 0 && g_get_monotonic_time() < until)
+        g_main_context_iteration(NULL, FALSE);
+
+    EXPECT_EQ(1u, glanceTickPosts());
+    EXPECT_TRUE(Peer::glanceTickArmed(dm));
+}
+
+// No glance, no clock: the display on, or the glance taken down with the
+// display still off, stops it and lets the system suspend.
+TEST_F(GlanceTest, DisplayOnStopsTheClock)
+{
+    glanceUp();
+    Peer::fireGlanceTick(dm);
+    ASSERT_TRUE(Peer::glanceTickAwake(dm));
+
+    setState("on");
+    compositorReplies("{\"returnValue\":true}");
+
+    EXPECT_FALSE(Peer::glanceTickArmed(dm));
+    EXPECT_FALSE(Peer::glanceTickAwake(dm));
+    EXPECT_EQ(0, Peer::glanceTickDueIn(dm));   // the kernel's timer cleared too
+}
+
+TEST_F(GlanceTest, GlanceDownStopsTheClock)
+{
+    glanceUp();
+    Peer::fireGlanceTimer(dm);
+    expectGlanceDown();
+
+    EXPECT_FALSE(Peer::glanceTickArmed(dm));
+    EXPECT_TRUE(Peer::allowSuspend(dm));
+
+    // A tick already on its way is dropped.
+    Peer::fireGlanceTick(dm);
+    EXPECT_EQ(0u, glanceTickPosts());
+}
+
+TEST_F(GlanceNotStoredTest, NoClockWithoutTheGlance)
+{
+    Peer::setGlanceSupported(dm, true);
+    displayOnFirst();
+    setState("off");
+    EXPECT_FALSE(Peer::glanceTickArmed(dm));
+}
+
+// A machine whose panel stays lit coming back from doze-suspend has the
+// glance there: [Display] GlanceDozeSuspend.
+TEST_F(GlanceTest, MachineCanHaveTheGlanceInDozeSuspend)
+{
+    Peer::setGlanceDozeSuspend(dm, true);
+    Peer::setGlanceSupported(dm, true);
+    displayOnFirst();
+    setState("off");
+    EXPECT_EQ("{\"state\":\"dozeSuspend\"}", lastPanelRequest());
     EXPECT_TRUE(Peer::glanceShown(dm));
 }
