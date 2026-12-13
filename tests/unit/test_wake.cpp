@@ -341,171 +341,175 @@ TEST_F(WakeGestureTest, PanelIsArmedAgainWhenTheDisplayGoesOff)
 
 /* ---- the gesture -------------------------------------------------------- */
 
-TEST_F(WakeGestureTest, DoubleTapLightsAnOffDisplayWhenNothingCoversIt)
+// The proximity sensor listens for as long as the display is off and the
+// gesture is armed, and no longer.
+TEST_F(WakeGestureTest, TheProximitySensorListensWhileTheDisplayIsOff)
+{
+    setState("on");
+    ASSERT_TRUE(lit(Peer::state(dm)));
+    EXPECT_FALSE(Peer::wakeProximityWatching(dm));
+
+    setState("off");
+    ASSERT_NE(FakeProximity::current, nullptr);
+    EXPECT_TRUE(FakeProximity::current->running);
+    EXPECT_TRUE(Peer::wakeProximityWatching(dm));
+    EXPECT_EQ(FakeProximity::starts, 1);
+    // Listening is not a reason to stay awake.
+    EXPECT_TRUE(Peer::allowSuspend(dm));
+
+    setState("on");
+    EXPECT_FALSE(FakeProximity::current->running);
+    EXPECT_FALSE(Peer::wakeProximityWatching(dm));
+
+    setState("off");
+    EXPECT_TRUE(FakeProximity::current->running);
+    EXPECT_EQ(FakeProximity::starts, 2);
+}
+
+TEST_F(WakeGestureSettingOffTest, TheProximitySensorIsLeftAloneWithTheSettingOff)
 {
     displayOff();
+    EXPECT_EQ(FakeProximity::created, 0);
+}
+
+// No reading since the display went off means nothing is in front of it.
+TEST_F(WakeGestureTest, DoubleTapLightsAnOffDisplayAtOnceWhenNothingCoversIt)
+{
+    displayOff();
+    Peer::wakeProximitySettled(dm);
 
     doubleTap();
-    // Not yet: the proximity sensor is asked first, and the device may not
-    // go back to sleep while it is.
-    EXPECT_EQ(Peer::state(dm), DisplayStateOff);
-    EXPECT_TRUE(Peer::wakeGesturePending(dm));
-    EXPECT_FALSE(Peer::allowSuspend(dm));
-    ASSERT_NE(FakeProximity::current, nullptr);
-    ASSERT_TRUE(FakeProximity::current->running);
-
-    // A reading does not decide by itself: the sensor is listened to until
-    // it has settled.
-    FakeProximity::current->publish(false);
-    EXPECT_EQ(Peer::state(dm), DisplayStateOff);
-    EXPECT_TRUE(Peer::wakeGesturePending(dm));
-    EXPECT_TRUE(FakeProximity::current->running);
-
-    Peer::fireWakeProximityTimeout(dm);
+    EXPECT_FALSE(Peer::wakeGesturePending(dm));
     compositorDone();
     EXPECT_TRUE(lit(Peer::state(dm)));
-    EXPECT_FALSE(Peer::wakeGesturePending(dm));
-    // The sensor ran for the check only.
     EXPECT_FALSE(FakeProximity::current->running);
 }
 
-// In a pocket or a bag.
+// In a pocket or a bag: the sensor said so when the phone went in.
 TEST_F(WakeGestureTest, DoubleTapIsIgnoredWhenThePanelIsCovered)
 {
     displayOff();
+    Peer::wakeProximitySettled(dm);
+    FakeProximity::current->publish(true);
 
     doubleTap();
-    ASSERT_NE(FakeProximity::current, nullptr);
-    FakeProximity::current->publish(true);
-    Peer::fireWakeProximityTimeout(dm);
-
+    doubleTap();
     EXPECT_EQ(Peer::state(dm), DisplayStateOff);
     EXPECT_FALSE(Peer::wakeGesturePending(dm));
-    EXPECT_FALSE(FakeProximity::current->running);
     EXPECT_TRUE(Peer::allowSuspend(dm));
+    // Still listening: it has to hear the phone come out again.
+    EXPECT_TRUE(FakeProximity::current->running);
 
-    // And the next one is checked afresh: what the sensor said last time
-    // does not carry over to a check in which it says nothing.
+    FakeProximity::current->publish(false);
     doubleTap();
-    Peer::fireWakeProximityTimeout(dm);
     compositorDone();
     EXPECT_TRUE(lit(Peer::state(dm)));
 }
 
-// sensorfw's hybris adaptor sends "far" when it has no value yet, and a
-// sensor needs a moment after its start: covered, the Titan Pocket and the
-// Nexus 5 say far first and near some hundred milliseconds later.
-TEST_F(WakeGestureTest, AFarBeforeTheSensorSettlesDoesNotLightACoveredPanel)
+// The last reading is the one that counts, however many came before.
+TEST_F(WakeGestureTest, TheLastReadingCounts)
 {
     displayOff();
+    Peer::wakeProximitySettled(dm);
+    FakeProximity::current->publish(true);
+    FakeProximity::current->publish(false);
+    FakeProximity::current->publish(true);
 
     doubleTap();
-    ASSERT_NE(FakeProximity::current, nullptr);
-    FakeProximity::current->publish(false);
     EXPECT_EQ(Peer::state(dm), DisplayStateOff);
-    FakeProximity::current->publish(true);
-    Peer::fireWakeProximityTimeout(dm);
 
-    EXPECT_EQ(Peer::state(dm), DisplayStateOff);
-    EXPECT_FALSE(Peer::wakeGesturePending(dm));
-    EXPECT_FALSE(FakeProximity::current->running);
-    EXPECT_TRUE(Peer::allowSuspend(dm));
+    FakeProximity::current->publish(false);
+    FakeProximity::current->publish(true);
+    FakeProximity::current->publish(false);
+    doubleTap();
+    compositorDone();
+    EXPECT_TRUE(lit(Peer::state(dm)));
 }
 
-// sensorfw gives the value it has while the sensor starts, inside start():
-// on a BraX3 that is the only reading a check gets.
-TEST_F(WakeGestureTest, AReadingGivenWhileTheSensorStartsCounts)
+// sensorfw hands over the value it last had from inside start(). It is as
+// old as the last time anything listened, and a Q25 started in the open
+// never corrects it: an old "covered" would keep the display dark for good.
+TEST_F(WakeGestureTest, TheValueSensorfwGivesAtTheStartIsNotAReading)
 {
-    displayOff();
+    setState("on");
     FakeProximity::onStart = 1;
+    setState("off");
+    ASSERT_EQ(Peer::state(dm), DisplayStateOff);
+    Peer::wakeProximitySettled(dm);
 
     doubleTap();
+    compositorDone();
+    EXPECT_TRUE(lit(Peer::state(dm)));
+}
+
+// What the sensor said while the display was last off is forgotten too.
+TEST_F(WakeGestureTest, AnEarlierCoverDoesNotOutliveTheDisplayComingOn)
+{
+    displayOff();
+    Peer::wakeProximitySettled(dm);
+    FakeProximity::current->publish(true);
+
+    setState("on");
+    setState("off");
+    Peer::wakeProximitySettled(dm);
+
+    doubleTap();
+    compositorDone();
+    EXPECT_TRUE(lit(Peer::state(dm)));
+}
+
+// A gesture right after the display went off waits for the sensor to have
+// had its time: covered, a Titan Pocket and a Nexus 5 say far first and near
+// some hundred milliseconds later.
+TEST_F(WakeGestureTest, DoubleTapRightAfterDisplayOffWaitsForTheSensor)
+{
+    displayOff();
+
+    doubleTap();
+    EXPECT_EQ(Peer::state(dm), DisplayStateOff);
     EXPECT_TRUE(Peer::wakeGesturePending(dm));
-    Peer::fireWakeProximityTimeout(dm);
+    // The device may not go back to sleep while it waits.
+    EXPECT_FALSE(Peer::allowSuspend(dm));
 
-    EXPECT_EQ(Peer::state(dm), DisplayStateOff);
-    EXPECT_FALSE(Peer::wakeGesturePending(dm));
-    EXPECT_FALSE(FakeProximity::current->running);
-
-    FakeProximity::onStart = -1;
-    doubleTap();
-    Peer::fireWakeProximityTimeout(dm);
-    compositorDone();
-    EXPECT_TRUE(lit(Peer::state(dm)));
-}
-
-// The Galaxy A3 (2015), covered: near, far, near within ten milliseconds.
-TEST_F(WakeGestureTest, AStrayFarBetweenTwoNearsDoesNotLightACoveredPanel)
-{
-    displayOff();
-
-    doubleTap();
-    ASSERT_NE(FakeProximity::current, nullptr);
-    FakeProximity::current->publish(true);
     FakeProximity::current->publish(false);
+    EXPECT_TRUE(Peer::wakeGesturePending(dm));
     FakeProximity::current->publish(true);
     Peer::fireWakeProximityTimeout(dm);
 
     EXPECT_EQ(Peer::state(dm), DisplayStateOff);
     EXPECT_FALSE(Peer::wakeGesturePending(dm));
+    EXPECT_TRUE(Peer::allowSuspend(dm));
+    EXPECT_TRUE(FakeProximity::current->running);
 }
 
-// The hand that covered the sensor while it tapped has gone.
-TEST_F(WakeGestureTest, TheLastReadingCountsWhenThePanelIsUncovered)
+TEST_F(WakeGestureTest, DoubleTapRightAfterDisplayOffLightsItWhenTheSensorStaysSilent)
 {
     displayOff();
 
     doubleTap();
-    ASSERT_NE(FakeProximity::current, nullptr);
-    FakeProximity::current->publish(true);
-    FakeProximity::current->publish(false);
-    Peer::fireWakeProximityTimeout(dm);
-    compositorDone();
-
-    EXPECT_TRUE(lit(Peer::state(dm)));
-}
-
-// A sensor that never answers is taken as clear.
-TEST_F(WakeGestureTest, DoubleTapLightsTheDisplayWhenTheSensorStaysSilent)
-{
-    displayOff();
-
     doubleTap();
     EXPECT_EQ(Peer::state(dm), DisplayStateOff);
+    EXPECT_TRUE(Peer::wakeGesturePending(dm));
 
     Peer::fireWakeProximityTimeout(dm);
     compositorDone();
     EXPECT_TRUE(lit(Peer::state(dm)));
     EXPECT_FALSE(Peer::wakeGesturePending(dm));
-    EXPECT_FALSE(FakeProximity::current->running);
 }
 
 // A device with no proximity sensor has nothing to check against.
 TEST_F(WakeGestureTest, DoubleTapLightsTheDisplayWithoutAProximitySensor)
 {
-    displayOff();
+    setState("on");
     FakeProximity::refuse = true;
+    setState("off");
+    ASSERT_EQ(Peer::state(dm), DisplayStateOff);
+    EXPECT_FALSE(Peer::wakeProximityWatching(dm));
 
     doubleTap();
     compositorDone();
     EXPECT_TRUE(lit(Peer::state(dm)));
     EXPECT_FALSE(Peer::wakeGesturePending(dm));
-}
-
-// Taps while the sensor is being asked are the same wake.
-TEST_F(WakeGestureTest, DoubleTapsDuringTheCheckAreOneWake)
-{
-    displayOff();
-
-    doubleTap();
-    doubleTap();
-    doubleTap();
-    EXPECT_EQ(FakeProximity::starts, 1);
-
-    FakeProximity::current->publish(false);
-    Peer::fireWakeProximityTimeout(dm);
-    compositorDone();
-    EXPECT_TRUE(lit(Peer::state(dm)));
 }
 
 // The setting off: a driver that reports the gesture anyway is not obeyed.
@@ -519,7 +523,8 @@ TEST_F(WakeGestureSettingOffTest, DoubleTapIsIgnored)
     EXPECT_EQ(FakeProximity::created, 0);
 }
 
-// Switched off while a check is under way: the answer no longer matters.
+// Switched off while a gesture waits: the answer no longer matters, and the
+// sensor is not needed any more.
 TEST_F(WakeGestureTest, SwitchingItOffDropsAPendingWake)
 {
     displayOff();
@@ -554,11 +559,11 @@ TEST_F(WakeGestureTest, TouchDoesNotWakeAnOffDisplay)
 {
     displayOff();
 
+    Peer::wakeProximitySettled(dm);
     fakehw::queueTouch();
     deliverTouches();
     EXPECT_EQ(Peer::state(dm), DisplayStateOff);
     EXPECT_FALSE(Peer::wakeGesturePending(dm));
-    EXPECT_EQ(FakeProximity::created, 0);
 }
 
 // While the phone app holds the proximity sensor for a call, an off display
@@ -577,7 +582,6 @@ TEST_F(WakeGestureTest, DoubleTapIsIgnoredWhileACallHoldsTheDisplayOff)
     doubleTap();
     EXPECT_EQ(Peer::state(dm), DisplayStateOffOnCall);
     EXPECT_FALSE(Peer::wakeGesturePending(dm));
-    EXPECT_EQ(FakeProximity::created, 1);
 }
 
 // A suspended device: the gesture resumes it, and the display comes on with
@@ -589,11 +593,8 @@ TEST_F(WakeGestureTest, DoubleTapResumesASuspendedDevice)
     ASSERT_EQ(Peer::state(dm), DisplayStateOffSuspended);
     fakebus::clearRecords();
 
+    Peer::wakeProximitySettled(dm);
     doubleTap();
-    EXPECT_TRUE(fakebus::callsTo(kResume).empty());
-    FakeProximity::current->publish(false);
-    EXPECT_TRUE(fakebus::callsTo(kResume).empty());
-    Peer::fireWakeProximityTimeout(dm);
     EXPECT_EQ(fakebus::callsTo(kResume).size(), 1u);
 
     Peer::suspended(dm, false);
@@ -608,9 +609,9 @@ TEST_F(WakeGestureTest, CoveredDoubleTapLeavesASuspendedDeviceAsleep)
     ASSERT_EQ(Peer::state(dm), DisplayStateOffSuspended);
     fakebus::clearRecords();
 
-    doubleTap();
+    Peer::wakeProximitySettled(dm);
     FakeProximity::current->publish(true);
-    Peer::fireWakeProximityTimeout(dm);
+    doubleTap();
     EXPECT_TRUE(fakebus::callsTo(kResume).empty());
 
     Peer::suspended(dm, false);

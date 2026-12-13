@@ -39,8 +39,11 @@ struct DisplayManagerTestPeer {
     static bool backlightOn(DisplayManager* dm) { return dm->m_backlightIsOn; }
     static bool wakeGesturePending(DisplayManager* dm) { return dm->m_wakeGesturePending; }
     static bool allowSuspend(DisplayManager* dm) { return dm->allowSuspend(); }
-    // What the main loop would do when the proximity sensor stays silent.
+    // What the main loop does when the sensor's settling time is over.
     static void fireWakeProximityTimeout(DisplayManager* dm) { dm->wakeProximityTimeout(); }
+    static bool wakeProximityWatching(DisplayManager* dm) { return dm->m_wakeProximityWatching; }
+    // As if the sensor had been running for its settling time already.
+    static void wakeProximitySettled(DisplayManager* dm) { dm->m_wakeProximitySince -= G_USEC_PER_SEC; }
     static void suspended(DisplayManager* dm, bool s) { dm->setSuspended(s); }
     static void requestCurrentLocation(DisplayManager* dm) { dm->requestCurrentLocation(); }
     static int32_t alertState(DisplayManager* dm) { return dm->m_alertState; }

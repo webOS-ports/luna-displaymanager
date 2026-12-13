@@ -295,14 +295,17 @@ private:
      * gesture; m_wakeGestureArmed is what the panel was last told, which lags
      * the setting while the display is off (see armWakeGesture).
      * A gesture is checked against the proximity sensor before it lights the
-     * display, with a sensor of its own that runs only for that check. */
+     * display, with a sensor of its own that listens while the display is
+     * off and the gesture armed (see watchWakeProximity). */
     bool                   m_tapToWake;
     bool                   m_tapToWakeSupported;
     bool                   m_wakeGestureArmed;
     bool                   m_wakeGesturePending;
     QProximitySensor*      m_wakeProximitySensor;
-    int                    m_wakeProximityReadings;   // since the check began
+    int                    m_wakeProximityReadings;   // since the sensor was started
     bool                   m_wakeProximityCovered;    // what the last of them said
+    bool                   m_wakeProximityWatching;   // the sensor is running, start() has returned
+    gint64                 m_wakeProximitySince;      // when it was started, monotonic us
     Timer<DisplayManager>* m_wakeProximityTimer;
 
     LSMessageToken         m_calbackOnToken;
@@ -388,6 +391,8 @@ private:
     int32_t touchpanelModeMask(bool keyboard) const;
     void armWakeGesture();
     void wakeFromGesture();
+    void watchWakeProximity(bool watch);
+    void decideWakeGesture();
     void endWakeProximityCheck();
     bool wakeProximityTimeout();
     int  alertRestoreState() const;

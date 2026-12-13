@@ -240,6 +240,8 @@ DisplayManager::DisplayManager()
     , m_wakeProximitySensor(NULL)
     , m_wakeProximityReadings(0)
     , m_wakeProximityCovered(false)
+    , m_wakeProximityWatching(false)
+    , m_wakeProximitySince(0)
     , m_wakeProximityTimer(new Timer<DisplayManager>(HostBase::instance()->masterTimer(), this, &DisplayManager::wakeProximityTimeout))
     , m_calbackOnToken(0)
     , m_calbackOffToken(0)
@@ -3564,7 +3566,7 @@ bool DisplayManager::setTapToWake (bool enable, bool save)
     armWakeGesture ();
 
     if (!enable)
-        endWakeProximityCheck ();
+        watchWakeProximity (false);
 
     if (changed)
     {
@@ -3598,18 +3600,68 @@ bool DisplayManager::setTapToWake (bool enable, bool save)
     return result;
 }
 
-/* How long a wake gesture listens to the proximity sensor before it decides.
+/*
+ * The proximity sensor and the wake gesture.
  *
- * The sensor is started for the check, and what it says first cannot be
- * trusted. sensorfw's hybris adaptor sends "far" as a placeholder when it
- * has no value yet, and the sensors themselves need a moment after a start:
- * a covered Titan Pocket says far at 20 ms and near at up to 365 ms, a
- * covered Nexus 5 far at 112 ms and near at 350 ms, a covered Galaxy A3
- * near, far, near within 10 ms. So every reading inside this window is only
- * noted, and the last one counts when it ends. A sensor that has said
- * nothing by then is taken as clear, as is a device without one, so that
- * the display still wakes there. */
+ * A gesture from a pocket or a bag must not light the display, and the
+ * proximity sensor is what tells. It is not asked when the gesture comes: it
+ * listens for as long as the display is off with the gesture armed, and the
+ * gesture is decided by what it said last.
+ *
+ * Asking at the gesture is what Android does, and it does not work on the
+ * sensors we have. A sensor started while it is covered cannot be trusted:
+ * the Q25's (hx32062se behind MediaTek's sensor hub) takes what it sees at
+ * its start as its baseline, says near after 0.2 s and far a second later,
+ * still covered, and nothing at the next start; a Mi A1's says nothing at
+ * all; a Titan Pocket and a Nexus 5 say far first and near up to 365 ms
+ * later. What every one of them does well is report a change while it runs.
+ * So it is started when the display goes off, which is in a hand and in the
+ * open far more often than not, and followed from there.
+ *
+ * Two things about a start:
+ * - sensorfw hands over the value it last had from inside start(). That
+ *   value is from the last time anything listened, however long ago; it is
+ *   not a reading and is dropped. The Q25 says nothing when it is started
+ *   uncovered, so an old "near" would stay for good.
+ * - no reading after a start means clear, as Android has it. A gesture that
+ *   comes before the sensor has had WAKE_PROXIMITY_SETTLE_MS waits for the
+ *   rest of that time, and the device does not suspend meanwhile.
+ *
+ * A device without the sensor, or a daemon started with the display off,
+ * has nothing to go by and wakes.
+ */
 #define WAKE_PROXIMITY_SETTLE_MS 500
+
+void DisplayManager::watchWakeProximity (bool watch)
+{
+    if (!watch)
+    {
+        endWakeProximityCheck ();
+        if (m_wakeProximityWatching && NULL != m_wakeProximitySensor)
+            m_wakeProximitySensor->stop ();
+        m_wakeProximityWatching = false;
+        return;
+    }
+
+    if (m_wakeProximityWatching)
+        return;
+
+    if (NULL == m_wakeProximitySensor)
+    {
+        m_wakeProximitySensor = new QProximitySensor(this);
+        connect(m_wakeProximitySensor, SIGNAL(readingChanged()),
+                this, SLOT(slotWakeProximityChanged()));
+    }
+
+    m_wakeProximityReadings = 0;
+    m_wakeProximityCovered = false;
+
+    m_wakeProximityWatching = m_wakeProximitySensor->start();
+    m_wakeProximitySince = g_get_monotonic_time ();
+
+    if (!m_wakeProximityWatching)
+        g_message ("%s: no proximity sensor to check wake gestures against", __PRETTY_FUNCTION__);
+}
 
 void DisplayManager::handleWakeGesture ()
 {
@@ -3630,7 +3682,7 @@ void DisplayManager::handleWakeGesture ()
     if (m_wakeGesturePending)
         return;
 
-    // The sensor a call holds is already running: its reading is current.
+    // The sensor a call holds is running too, and has the say there.
     if (m_proximityEnabled)
     {
         if (m_proximityActivated)
@@ -3640,43 +3692,49 @@ void DisplayManager::handleWakeGesture ()
         return;
     }
 
-    // Otherwise ask it, so that a pocket or a bag does not light the display.
-    if (NULL == m_wakeProximitySensor)
+    if (!m_wakeProximityWatching)
     {
-        m_wakeProximitySensor = new QProximitySensor(this);
-        connect(m_wakeProximitySensor, SIGNAL(readingChanged()),
-                this, SLOT(slotWakeProximityChanged()));
-    }
-
-
-    m_wakeProximityReadings = 0;
-    m_wakeProximityCovered = false;
-
-    // Pending before the sensor starts: sensorfw hands over the value it has
-    // from inside start(), and on some devices that is the only reading.
-    m_wakeGesturePending = true;
-
-    if (!m_wakeProximitySensor->start())
-    {
-        // No proximity sensor on this device: nothing to check against.
-        m_wakeGesturePending = false;
         wakeFromGesture ();
         return;
     }
 
-    m_wakeProximityTimer->start (WAKE_PROXIMITY_SETTLE_MS);
+    const gint64 sinceMs = (g_get_monotonic_time () - m_wakeProximitySince) / 1000;
+    if (sinceMs >= 0 && sinceMs < WAKE_PROXIMITY_SETTLE_MS)
+    {
+        // The display has only just gone off: give the sensor its time.
+        m_wakeGesturePending = true;
+        m_wakeProximityTimer->start ((guint) (WAKE_PROXIMITY_SETTLE_MS - sinceMs));
+        return;
+    }
+
+    decideWakeGesture ();
+}
+
+void DisplayManager::decideWakeGesture ()
+{
+    if (m_wakeProximityCovered)
+        g_message ("%s: proximity sensor covered, ignoring the wake gesture", __PRETTY_FUNCTION__);
+    else
+        wakeFromGesture ();
 }
 
 void DisplayManager::slotWakeProximityChanged ()
 {
-    if (!m_wakeGesturePending || NULL == m_wakeProximitySensor)
+    if (NULL == m_wakeProximitySensor)
         return;
 
     QProximityReading* reading = m_wakeProximitySensor->reading();
     if (NULL == reading)
         return;
 
-    // Noted, not acted on: see WAKE_PROXIMITY_SETTLE_MS.
+    // Not watching yet: this is from inside start(), sensorfw's old value.
+    if (!m_wakeProximityWatching)
+    {
+        g_message ("%s: dropping sensorfw's old value (%s)", __PRETTY_FUNCTION__,
+                   reading->close() ? "covered" : "clear");
+        return;
+    }
+
     m_wakeProximityCovered = reading->close();
     m_wakeProximityReadings++;
     g_message ("%s: proximity reading %d: %s", __PRETTY_FUNCTION__, m_wakeProximityReadings,
@@ -3687,36 +3745,20 @@ bool DisplayManager::wakeProximityTimeout ()
 {
     if (m_wakeGesturePending)
     {
-        const bool covered = m_wakeProximityCovered;
-        const int readings = m_wakeProximityReadings;
-
         endWakeProximityCheck ();
-
-        if (covered)
-        {
-            g_message ("%s: proximity sensor covered (%d readings), ignoring the wake gesture",
-                       __PRETTY_FUNCTION__, readings);
-        }
-        else
-        {
-            if (0 == readings)
-                g_message ("%s: no proximity reading in %d ms, taking it as clear", __PRETTY_FUNCTION__,
-                           WAKE_PROXIMITY_SETTLE_MS);
-            wakeFromGesture ();
-        }
+        decideWakeGesture ();
     }
     return false;
 }
 
+// Drops a gesture that is waiting for the sensor to settle. The sensor
+// itself is watchWakeProximity's.
 void DisplayManager::endWakeProximityCheck ()
 {
     m_wakeGesturePending = false;
 
     if (m_wakeProximityTimer && m_wakeProximityTimer->running())
         m_wakeProximityTimer->stop ();
-
-    if (NULL != m_wakeProximitySensor)
-        m_wakeProximitySensor->stop ();
 }
 
 void DisplayManager::wakeFromGesture ()
@@ -4794,6 +4836,7 @@ void DisplayManager::displayOn(bool als)
     bool wasDisplayOffBefore = !m_displayOn;
 
     m_displayOn = true;
+    watchWakeProximity (false);
 
     g_message("%s", __PRETTY_FUNCTION__);
 
@@ -4869,7 +4912,12 @@ void DisplayManager::displayOff()
     // the setting did not change, as a driver may drop it over a resume or
     // a firmware reload.
     if (wasDisplayOnBefore)
+    {
         armWakeGesture ();
+        // And from here the proximity sensor is listened to, so that a
+        // gesture finds its answer waiting.
+        watchWakeProximity (m_wakeGestureArmed);
+    }
 
     m_displayOn = false;
 
