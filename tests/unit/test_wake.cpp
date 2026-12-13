@@ -31,82 +31,17 @@
  */
 
 #include "fixture.h"
+#include "fakeproximity.h"
 #include "InputEventMonitor.h"
 
 #include <QMetaObject>
-#include <QProximitySensor>
-#include <QtSensors/qsensorbackend.h>
-#include <QtSensors/qsensormanager.h>
 
 #include <json.h>
 
 namespace {
 
-const char kProximityId[] = "test.proximity";
 const char* const kPrefsSet = "palm://com.palm.preferences/appProperties/setAppProperty";
 const char* const kResume = "luna://com.webos.service.sleep/com/palm/power/resume";
-
-class FakeProximity : public QSensorBackend {
-public:
-    explicit FakeProximity(QSensor* sensor) : QSensorBackend(sensor)
-    {
-        setReading<QProximityReading>(&m_reading);
-        addDataRate(1, 100);
-        current = this;
-        created++;
-    }
-    ~FakeProximity() override
-    {
-        if (current == this)
-            current = nullptr;
-    }
-    void start() override
-    {
-        // A device with no proximity sensor: the backend cannot start.
-        if (refuse) {
-            sensorStopped();
-            return;
-        }
-        running = true;
-        starts++;
-        // sensorfw hands over the value it has while the sensor starts,
-        // before start() returns.
-        if (onStart != 0)
-            publish(onStart > 0);
-    }
-    void stop() override { running = false; }
-
-    void publish(bool covered)
-    {
-        m_reading.setClose(covered);
-        m_reading.setTimestamp(++m_timestamp);
-        newReadingAvailable();
-    }
-
-    bool running = false;
-    static FakeProximity* current;
-    static int created;
-    static int starts;
-    static bool refuse;
-    static int onStart;   // reading given inside start(): 0 none, 1 covered, -1 clear
-
-private:
-    QProximityReading m_reading;
-    quint64 m_timestamp = 0;
-};
-
-FakeProximity* FakeProximity::current = nullptr;
-int FakeProximity::created = 0;
-int FakeProximity::starts = 0;
-bool FakeProximity::refuse = false;
-int FakeProximity::onStart = 0;
-
-class FakeProximityFactory : public QSensorBackendFactory {
-public:
-    QSensorBackend* createBackend(QSensor* sensor) override { return new FakeProximity(sensor); }
-};
-
-FakeProximityFactory factory;
 
 int boolField(const std::string& reply, const char* key)
 {

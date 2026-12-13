@@ -132,6 +132,7 @@ if have cppcheck; then
 		--suppress=checkersReport --suppress=unusedFunction --suppress=normalCheckLevelMaxBranches \
 		--template='{file}:{line}: {severity}: {message} [{id}]' \
 		-I "$SRC/Src" -DHAS_NYX -DHAS_LUNA_PREF -DHAS_DISPLAY_TIMEOUT -DQT_NO_KEYWORDS -D__linux__ -D__GNUC__ \
+		--include="$S/usr/include/sysmgr-common/JSONUtils.h" \
 		$(cd "$SRC" && printf '%s ' $SOURCES | sed "s|Src/|$SRC/Src/|g") \
 		>"$WORK/cppcheck.log" 2>&1
 	# Style findings (naming, const-ness, override, C casts) are listed for

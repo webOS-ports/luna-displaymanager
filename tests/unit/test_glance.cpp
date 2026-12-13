@@ -31,6 +31,10 @@
  */
 
 #include "fixture.h"
+#include "fakeproximity.h"
+#include "InputEventMonitor.h"
+
+#include <QMetaObject>
 
 #include <json.h>
 
@@ -38,6 +42,29 @@ namespace {
 
 const char* const kSetDisplayState = "luna://com.webos.surfacemanager/setDisplayState";
 const char* const kPrefsSet = "palm://com.palm.preferences/appProperties/setAppProperty";
+const char* const kPower = "/com/palm/power";
+
+std::string battery(int percent)
+{
+    return "{\"percent\":" + std::to_string(percent) + ",\"percent_ui\":" + std::to_string(percent)
+         + ",\"temperature_C\":25,\"current_mA\":-300,\"avg_current_mA\":-280,\"voltage_mV\":3900,"
+           "\"capacity_mAh\":1500.000000,\"capacity_full_mAh\":3000.000000,"
+           "\"capacity_design_mAh\":3000.000000,\"health\":\"good\"}";
+}
+
+// batteryd's chargerStatus, as in test_power.cpp.
+const char* const kUsbConnected =
+    "{\"type\":\"usb\",\"name\":\"usb\",\"connected\":true,\"current_mA\":500,\"message_source\":\"batteryd\"}";
+
+// What the socket notifier does when the keys device has events.
+void powerKey()
+{
+    fakehw::queueKey(NYX_KEYS_CUSTOM_KEY_POWER_ON, NYX_KEY_TYPE_CUSTOM, true);
+    fakehw::queueKey(NYX_KEYS_CUSTOM_KEY_POWER_ON, NYX_KEY_TYPE_CUSTOM, false);
+    InputEventMonitor monitor;
+    ASSERT_TRUE(QMetaObject::invokeMethod(&monitor, "readKeyboardData", Qt::DirectConnection));
+}
+
 int boolField(const std::string& reply, const char* key)
 {
     json_object* o = json_tokener_parse(reply.c_str());
@@ -66,8 +93,54 @@ class GlanceTest : public DisplayManagerTest {
 protected:
     void setUpHost() override
     {
+        FakeProximity::created = 0;
+        FakeProximity::starts = 0;
+        FakeProximity::refuse = false;
+        FakeProximity::onStart = 0;
+        QSensorManager::registerBackend(QProximitySensor::sensorType, kProximityId, &factory);
+        QSensorManager::setDefaultBackend(QProximitySensor::sensorType, kProximityId);
         if (glanceStored())
             fakehw::setAppPref("glance", "{\"glance\":true}");
+    }
+
+    void TearDown() override
+    {
+        DisplayManagerTest::TearDown();
+        QSensorManager::unregisterBackend(QProximitySensor::sensorType, kProximityId);
+    }
+
+    // Supported, on, and the display gone off with the glance up and the
+    // compositor done with it; the records cleared.
+    void glanceUp()
+    {
+        Peer::setGlanceSupported(dm, true);
+        displayOnFirst();
+        setState("off");
+        ASSERT_EQ("{\"state\":\"doze\"}", lastPanelRequest());
+        ASSERT_TRUE(Peer::glanceShown(dm));
+        compositorReplies("{\"returnValue\":true}");
+        fakebus::clearRecords();
+    }
+
+    // The glance has gone: the panel asked to power off, the shell told.
+    void expectGlanceDown()
+    {
+        EXPECT_FALSE(Peer::glanceShown(dm));
+        EXPECT_EQ("{\"state\":\"off\"}", lastPanelRequest());
+        auto off = displayOffPosts();
+        ASSERT_EQ(1u, off.size());
+        EXPECT_EQ(0, boolField(off[0], "glance"));
+        compositorReplies("{\"returnValue\":true}");
+        fakebus::clearRecords();
+    }
+
+    void expectGlanceBack()
+    {
+        EXPECT_TRUE(Peer::glanceShown(dm));
+        EXPECT_EQ("{\"state\":\"doze\"}", lastPanelRequest());
+        auto off = displayOffPosts();
+        ASSERT_EQ(1u, off.size());
+        EXPECT_EQ(1, boolField(off[0], "glance"));
     }
 
     // The setting as the daemon finds it stored at start-up.
@@ -321,4 +394,183 @@ TEST_F(GlanceTest, SettingMustBeABoolean)
     ASSERT_FALSE(r.replies.empty());
     EXPECT_EQ(0, boolField(r.replies.back(), "returnValue"));
     EXPECT_EQ(1, property("glance"));
+}
+
+/* ---- what takes the glance down ------------------------------------------ */
+
+// Pocket or face down: the panel powers off, and the glance is back once the
+// sensor clears.
+TEST_F(GlanceTest, CoveredProximityTakesTheGlanceDownUntilItClears)
+{
+    glanceUp();
+    ASSERT_NE(FakeProximity::current, nullptr);
+    EXPECT_TRUE(FakeProximity::current->running);
+
+    FakeProximity::current->publish(true);
+    expectGlanceDown();
+    EXPECT_EQ(DisplayStateOff, Peer::state(dm));
+
+    FakeProximity::current->publish(false);
+    expectGlanceBack();
+}
+
+// The glance watches the sensor without tap to wake, and the display on
+// stops it.
+TEST_F(GlanceTest, ProximityIsWatchedForTheGlanceAlone)
+{
+    call("/control", "setProperty", "{\"tapToWake\":false}");
+    glanceUp();
+    ASSERT_NE(FakeProximity::current, nullptr);
+    EXPECT_TRUE(FakeProximity::current->running);
+
+    setState("on");
+    EXPECT_FALSE(FakeProximity::current->running);
+}
+
+TEST_F(GlanceTest, TimeoutTakesTheGlanceDownUntilTheDisplayIsOn)
+{
+    EXPECT_EQ(600, intField(call("/control", "getProperty", "{\"properties\":[\"glanceTimeout\"]}").replies.back(), "glanceTimeout"));
+    glanceUp();
+    EXPECT_TRUE(Peer::glanceTimerRunning(dm));
+
+    Peer::fireGlanceTimer(dm);
+    expectGlanceDown();
+
+    // A clear sensor does not bring it back: it timed out.
+    FakeProximity::current->publish(false);
+    EXPECT_FALSE(Peer::glanceShown(dm));
+    EXPECT_TRUE(displayOffPosts().empty());
+
+    // The next time the display goes off, the glance is up again.
+    setState("on");
+    EXPECT_FALSE(Peer::glanceTimerRunning(dm));
+    compositorReplies("{\"returnValue\":true}");
+    setState("off");
+    EXPECT_TRUE(Peer::glanceShown(dm));
+    EXPECT_TRUE(Peer::glanceTimerRunning(dm));
+}
+
+// The timeout comes from the kernel, through the timerfd and the main loop.
+TEST_F(GlanceTest, TimeoutComesThroughTheAlarmTimer)
+{
+    glanceUp();
+    ASSERT_TRUE(Peer::glanceTimerRunning(dm));
+    ASSERT_TRUE(Peer::armGlanceAlarmMs(dm, 20));
+
+    const gint64 until = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
+    while (Peer::glanceShown(dm) && g_get_monotonic_time() < until)
+        g_main_context_iteration(NULL, FALSE);
+
+    EXPECT_FALSE(Peer::glanceTimerRunning(dm));
+    expectGlanceDown();
+}
+
+// The display on before the timeout: it is cleared, and does not fire later.
+TEST_F(GlanceTest, DisplayOnClearsTheTimeout)
+{
+    glanceUp();
+    ASSERT_TRUE(Peer::armGlanceAlarmMs(dm, 20));
+    setState("on");
+    compositorReplies("{\"returnValue\":true}");
+    EXPECT_FALSE(Peer::glanceTimerRunning(dm));
+
+    const gint64 until = g_get_monotonic_time() + 100 * 1000;
+    while (g_get_monotonic_time() < until)
+        g_main_context_iteration(NULL, FALSE);
+
+    fakebus::clearRecords();
+    setState("off");
+    EXPECT_TRUE(Peer::glanceShown(dm));
+}
+
+TEST_F(GlanceTest, TimeoutZeroMeansNoTimeout)
+{
+    auto r = call("/control", "setProperty", "{\"glanceTimeout\":0}");
+    ASSERT_FALSE(r.replies.empty());
+    EXPECT_EQ(1, boolField(r.replies.back(), "returnValue"));
+    auto calls = fakebus::callsTo(kPrefsSet);
+    ASSERT_FALSE(calls.empty());
+    EXPECT_NE(std::string::npos, calls.back().payload.find("\"glanceTimeout\":0"));
+
+    glanceUp();
+    EXPECT_FALSE(Peer::glanceTimerRunning(dm));
+}
+
+TEST_F(GlanceTest, TimeoutMustBeSecondsZeroOrMore)
+{
+    for (const char* bad : {"{\"glanceTimeout\":-1}", "{\"glanceTimeout\":\"10\"}", "{\"glanceTimeout\":true}"}) {
+        auto r = call("/control", "setProperty", bad);
+        ASSERT_FALSE(r.replies.empty()) << bad;
+        EXPECT_EQ(0, boolField(r.replies.back(), "returnValue")) << bad;
+        EXPECT_EQ(61, intField(r.replies.back(), "errorCode")) << bad;
+    }
+    EXPECT_EQ(600, intField(call("/control", "getProperty", "{\"properties\":[\"glanceTimeout\"]}").replies.back(), "glanceTimeout"));
+}
+
+// The power key with the glance up powers the panel down; it does not light
+// the display. The next press does.
+TEST_F(GlanceTest, PowerKeyTakesTheGlanceDownAndTheNextPressLights)
+{
+    glanceUp();
+
+    powerKey();
+    EXPECT_EQ(DisplayStateOff, Peer::state(dm));
+    expectGlanceDown();
+
+    powerKey();
+    EXPECT_NE(DisplayStateOff, Peer::state(dm));
+    EXPECT_EQ("{\"state\":\"on\"}", lastPanelRequest());
+}
+
+// Without the glance up, the power key lights an off display as ever.
+TEST_F(GlanceNotStoredTest, PowerKeyLightsADarkDisplay)
+{
+    Peer::setGlanceSupported(dm, true);
+    displayOnFirst();
+    setState("off");
+    compositorReplies("{\"returnValue\":true}");
+    fakebus::clearRecords();
+
+    powerKey();
+    EXPECT_NE(DisplayStateOff, Peer::state(dm));
+}
+
+TEST_F(GlanceTest, LowBatteryTakesTheGlanceDownAndAChargerBringsItBack)
+{
+    glanceUp();
+
+    fakebus::emitSignal(kPower, "batteryStatus", battery(15));
+    EXPECT_TRUE(Peer::glanceShown(dm));
+    EXPECT_TRUE(displayOffPosts().empty());
+
+    fakebus::emitSignal(kPower, "batteryStatus", battery(14));
+    expectGlanceDown();
+
+    // A display that goes off on a low battery is plainly off.
+    setState("on");
+    compositorReplies("{\"returnValue\":true}");
+    setState("off");
+    EXPECT_FALSE(Peer::glanceShown(dm));
+    EXPECT_EQ("{\"state\":\"off\"}", lastPanelRequest());
+    compositorReplies("{\"returnValue\":true}");
+    fakebus::clearRecords();
+
+    // On a charger it may glance at any level.
+    fakebus::emitSignal(kPower, "chargerStatus", kUsbConnected);
+    ASSERT_NE(CHARGER_NONE, Peer::charger(dm));
+    if (!fakebus::callsTo(kSetDisplayState).empty())
+        compositorReplies("{\"returnValue\":true}");
+    setState("on");
+    compositorReplies("{\"returnValue\":true}");
+    fakebus::clearRecords();
+    setState("off");
+    EXPECT_TRUE(Peer::glanceShown(dm));
+}
+
+TEST_F(GlanceTest, NoBatteryLimitWhenTheMachineSetsNone)
+{
+    Peer::setGlanceMinBattery(dm, 0);
+    glanceUp();
+    fakebus::emitSignal(kPower, "batteryStatus", battery(1));
+    EXPECT_TRUE(Peer::glanceShown(dm));
 }

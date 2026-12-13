@@ -216,6 +216,7 @@ public:
     bool setMaximumBrightness (int maxBrightness, bool save=true);
     bool setTapToWake (bool enable, bool save=true);
     bool setGlance (bool enable, bool save=true);
+    bool setGlanceTimeout (int seconds, bool save=true);
     int  getMaximumBrightness () { return m_maxBrightness; }
 
     void unlock();
@@ -376,14 +377,44 @@ private:
      * luna-platform.conf, because a hwcomposer that accepts doze does not
      * mean the panel has a low-power mode (a video mode panel treats it as
      * plain on), and cleared if the compositor refuses it. m_glanceShown is
-     * whether the panel is dozing with the glance up now. */
+     * whether the panel is dozing with the glance up now.
+     *
+     * The glance is taken down, the panel powered off, while the display
+     * stays off (glanceWanted):
+     * - m_glanceTimedOut: m_glanceTimeout seconds (the user's glanceTimeout,
+     *   0 for never) after the display went off.
+     * - m_glanceDismissed: the power key, pressed with the glance up.
+     * - the proximity sensor covered: a pocket, a bag, face down. It comes
+     *   back when the sensor clears.
+     * - the battery under m_glanceMinBattery percent ([Display]
+     *   GlanceMinBattery, 0 for no limit) with no charger. It comes back
+     *   with a charger.
+     * The first two last until the display is next on. */
     bool                   m_glance;
     bool                   m_glanceSupported;
     int                    m_glanceBrightness;
     bool                   m_glanceShown;
+    int                    m_glanceTimeout;
+    bool                   m_glanceTimedOut;
+    bool                   m_glanceDismissed;
+    int                    m_glanceMinBattery;
+    /* The glance timeout runs on the kernel's alarm timer, a timerfd on
+     * CLOCK_BOOTTIME_ALARM: the device suspends with the glance up, the
+     * time it spends suspended counts, and the timeout wakes it to take the
+     * glance down. Without CAP_WAKE_ALARM, CLOCK_BOOTTIME: suspended time
+     * counts, but the timeout is only seen at the next wake. */
+    int                    m_glanceAlarmFd;
+    guint                  m_glanceAlarmSource;
+    bool                   m_glanceAlarmArmed;
+    void armGlanceAlarm (int seconds);
+    void disarmGlanceAlarm ();
+    static gboolean glanceAlarmReady (gint fd, GIOCondition condition, gpointer ctx);
     bool glanceWanted ();
+    bool glanceWatchesProximity () const;
     void readGlanceConfig ();
     void glanceRefused ();
+    void refreshGlance (const char *why);
+    bool glanceTimeoutFired ();
 
     bool m_powerKeyPressEventScheduled;
 
