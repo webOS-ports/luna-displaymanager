@@ -104,6 +104,13 @@
 #define WATCHDOG_MIN_PERIOD_MS 5000
 
 #define URI_COMPOSITOR_SET_DISPLAY_STATE "luna://com.webos.surfacemanager/setDisplayState"
+// The compositor's answer to a panel power state it does not have.
+#define COMPOSITOR_ERR_UNSUPPORTED_STATE 109
+// What a compositor that knows only "on" and "off" answers to anything else.
+#define COMPOSITOR_ERR_INVALID_STATE 107
+// Backlight level (as for maximumBrightness) while the glance is up, unless
+// [Display] GlanceBrightness says otherwise.
+#define DEFAULT_GLANCE_BRIGHTNESS 10
 // Longest we wait for the compositor to confirm a panel power change
 // before carrying on (raising the backlight / allowing suspend) anyway.
 #define COMPOSITOR_REPLY_TIMEOUT_MS 500
@@ -235,6 +242,10 @@ DisplayManager::DisplayManager()
     , m_proximitySensor(NULL)
     , m_tapToWake(false)
     , m_tapToWakeSupported(false)
+    , m_glance(false)
+    , m_glanceSupported(false)
+    , m_glanceBrightness(DEFAULT_GLANCE_BRIGHTNESS)
+    , m_glanceShown(false)
     , m_wakeGestureArmed(false)
     , m_wakeGesturePending(false)
     , m_wakeProximitySensor(NULL)
@@ -265,6 +276,7 @@ DisplayManager::DisplayManager()
     , m_powerKeyPressEventScheduled(false)
     , m_compositorDisplayOn(true)
     , m_compositorPendingOn(true)
+    , m_compositorPendingDoze(false)
     , m_compositorCallToken(LSMESSAGE_TOKEN_INVALID)
     , m_compositorTimer(new Timer<DisplayManager>(HostBase::instance()->masterTimer(), this, &DisplayManager::compositorTimeout))
 {
@@ -443,6 +455,8 @@ DisplayManager::DisplayManager()
 
     m_instance = this;
 
+    readGlanceConfig ();
+
     // initialize als
     m_als = new AmbientLightSensor ();
     connect(m_als, &AmbientLightSensor::currentRegionChanged, this, &DisplayManager::updateBrightness);
@@ -501,6 +515,14 @@ DisplayManager::DisplayManager()
         if (object)
         {
             m_tapToWake = json_object_get_boolean(json_object_object_get(object, "tapToWake"));
+            json_object_put(object);
+            object = 0;
+        }
+
+        LPAppCopyValueCJ (prefHandle, "glance", &object);
+        if (object)
+        {
+            m_glance = json_object_get_boolean(json_object_object_get(object, "glance"));
             json_object_put(object);
             object = 0;
         }
@@ -1746,7 +1768,10 @@ bool DisplayManager::notifySubscribers(int type, sptr<Event> event)
             break;
         case DISPLAY_EVENT_OFF:
             isPublic = true;
-            notification = g_strdup_printf ("{\"returnValue\":true,\"event\":\"displayOff\"}");
+            // "glance": the panel stays lit in its low-power mode for the
+            // shell's glance, instead of going dark.
+            notification = g_strdup_printf ("{\"returnValue\":true,\"event\":\"displayOff\",\"glance\":%s}",
+                                            glanceWanted() ? "true" : "false");
             break;
         case DISPLAY_EVENT_TIMEOUTS:
             notification = g_strdup_printf ("{\"returnValue\":true,\"event\":\"changedTimeout\",\"timeout\":%i}",
@@ -1865,6 +1890,8 @@ Get display properties.
 \li proximityEnabled
 \li tapToWake
 \li tapToWakeSupported (read only: whether this device's touch panel has a wake gesture)
+\li glance
+\li glanceSupported (read only: whether this device's panel has a low-power mode to show the glance in)
 
 \subsection com_palm_display_control_get_property_returns Returns:
 \code
@@ -2027,6 +2054,16 @@ bool DisplayManager::controlGetProperty(LSHandle *sh, LSMessage *message, void *
             result = true;
             json_object_object_add(reply, "tapToWakeSupported", json_object_new_boolean(dm->m_tapToWakeSupported));
         }
+        else if (0 == strcmp (property, "glance"))
+        {
+            result = true;
+            json_object_object_add(reply, "glance", json_object_new_boolean(dm->m_glance));
+        }
+        else if (0 == strcmp (property, "glanceSupported"))
+        {
+            result = true;
+            json_object_object_add(reply, "glanceSupported", json_object_new_boolean(dm->m_glanceSupported));
+        }
     }
 
 done:
@@ -2080,7 +2117,8 @@ Set display properties.
     "onWhenConnected": boolean,
     "maximumBrightness": integer,
     "proximityEnabled": boolean,
-    "tapToWake": boolean
+    "tapToWake": boolean,
+    "glance": boolean
 }
 \endcode
 
@@ -2092,6 +2130,7 @@ Set display properties.
 \param maximumBrightness Display maximum brightness.
 \param proximityEnabled Toggle proximity sensor. Requires \e client parameter to be set.
 \param tapToWake Light the display at a double tap on it while it is off. Refused where getProperty says tapToWakeSupported is false.
+\param glance With the display off, keep the panel lit in its low-power mode at a low brightness, for the shell to show a clock on, instead of powering it down. Refused where getProperty says glanceSupported is false.
 
 \subsection com_palm_display_control_set_property_returns Returns:
 \code
@@ -2132,10 +2171,12 @@ bool DisplayManager::controlSetProperty(LSHandle *sh, LSMessage *message, void *
     LSError lserror;
     LSErrorInit(&lserror);
 
-    // {"requestBlock": boolean, "client": string, "powerKeyBlock": boolean, "timeout": integer, "onWhenConnected": boolean, "maximumBrightness": integer, "proximityEnabled": boolean, "tapToWake": boolean }
+    // {"requestBlock": boolean, "client": string, "powerKeyBlock": boolean, "timeout": integer, "onWhenConnected": boolean, "maximumBrightness": integer, "proximityEnabled": boolean, "tapToWake": boolean, "glance": boolean }
     VALIDATE_SCHEMA_AND_RETURN(sh,
                                message,
-                               SCHEMA_8(REQUIRED(requestBlock, boolean), REQUIRED(client, string), REQUIRED(powerKeyBlock, boolean), REQUIRED(timeout, integer), REQUIRED(onWhenConnected, boolean), REQUIRED(maximumBrightness, integer), REQUIRED(proximityEnabled, boolean), REQUIRED(tapToWake, boolean)));
+                               // sysmgr-common's SCHEMA_ macros stop at eight: the last
+                               // two properties go in as one, joined like the rest.
+                               SCHEMA_8(REQUIRED(requestBlock, boolean), REQUIRED(client, string), REQUIRED(powerKeyBlock, boolean), REQUIRED(timeout, integer), REQUIRED(onWhenConnected, boolean), REQUIRED(maximumBrightness, integer), REQUIRED(proximityEnabled, boolean), REQUIRED(tapToWake, boolean) "," REQUIRED(glance, boolean)));
 
     bool result = false;
     const char* str = LSMessageGetPayload(message);
@@ -2321,6 +2362,31 @@ bool DisplayManager::controlSetProperty(LSHandle *sh, LSMessage *message, void *
         if (!result) {
             errorCode = 57;
             errorText = "failed to store tapToWake in preferences";
+            goto done;
+        }
+    }
+
+    label = json_object_object_get(root, "glance");
+    if (label)
+    {
+        if (!json_object_is_type(label, json_type_boolean)) {
+            errorCode = 58;
+            errorText = "'glance' must be a boolean";
+            result = false;
+            goto done;
+        }
+        // Switching it off is always fine; switching it on needs a panel
+        // with a low-power mode.
+        if (json_object_get_boolean(label) && !dm->m_glanceSupported) {
+            errorCode = 59;
+            errorText = "'glance' is not supported on this device";
+            result = false;
+            goto done;
+        }
+        result = dm->setGlance (json_object_get_boolean(label));
+        if (!result) {
+            errorCode = 60;
+            errorText = "failed to store glance in preferences";
             goto done;
         }
     }
@@ -2759,11 +2825,11 @@ bool DisplayManager::controlStatus(LSHandle *sh, LSMessage *message, void *ctx)
     // We expose less information on the public bus than the private bus
     if (isPublic)
     {
-        status = g_strdup_printf ("{\"returnValue\":true,\"event\":\"request\",\"state\":\"%s\",\"subscribed\":%s}", state, subscribed ? "true" : "false");
+        status = g_strdup_printf ("{\"returnValue\":true,\"event\":\"request\",\"state\":\"%s\",\"glance\":%s,\"subscribed\":%s}", state, dm->m_glanceShown ? "true" : "false", subscribed ? "true" : "false");
     }
     else
     {
-        status = g_strdup_printf ("{\"returnValue\":true,\"event\":\"request\",\"state\":\"%s\",\"timeout\":%i,\"blockDisplay\":\"%s\",\"active\":%s,\"subscribed\":%s}", state, (dm->m_totalTimeout) / 1000, dm->m_dnast > 0 ? "true" : "false" , dm->m_activity->running() ? "true": "false", subscribed ? "true" : "false");
+        status = g_strdup_printf ("{\"returnValue\":true,\"event\":\"request\",\"state\":\"%s\",\"glance\":%s,\"timeout\":%i,\"blockDisplay\":\"%s\",\"active\":%s,\"subscribed\":%s}", state, dm->m_glanceShown ? "true" : "false", (dm->m_totalTimeout) / 1000, dm->m_dnast > 0 ? "true" : "false" , dm->m_activity->running() ? "true": "false", subscribed ? "true" : "false");
     }
 
     if (NULL != status)
@@ -3601,6 +3667,137 @@ bool DisplayManager::setTapToWake (bool enable, bool save)
 }
 
 /*
+ * Glance.
+ *
+ * The machine says whether its panel has a low-power mode, in [Display] of
+ * luna.conf or (taking precedence, as a machine's file) luna-platform.conf:
+ *
+ *   LowPowerDisplay=true    the panel can stay lit in a low-power mode
+ *   GlanceBrightness=10     backlight level while it does (1-100)
+ *
+ * It is not asked of the compositor: a hwcomposer accepts doze on panels that
+ * have no such mode and keeps them plainly on (a video mode panel on the
+ * Galaxy A3), which would cost the battery a lit panel all night. A compositor
+ * that refuses the mode, though, takes it away (glanceRefused).
+ */
+void DisplayManager::readGlanceConfig ()
+{
+    static const char *const files[] = { "/etc/palm/luna.conf", "/etc/palm/luna-platform.conf" };
+
+    for (const char *file : files)
+    {
+        GKeyFile *keyFile = g_key_file_new ();
+        if (g_key_file_load_from_file (keyFile, file, G_KEY_FILE_NONE, NULL))
+        {
+            GError *error = NULL;
+            gboolean lowPower = g_key_file_get_boolean (keyFile, "Display", "LowPowerDisplay", &error);
+            if (error)
+                g_clear_error (&error);
+            else
+                m_glanceSupported = lowPower;
+
+            gint brightness = g_key_file_get_integer (keyFile, "Display", "GlanceBrightness", &error);
+            if (error)
+                g_clear_error (&error);
+            else
+                m_glanceBrightness = CLAMP (brightness, 1, 100);
+        }
+        g_key_file_free (keyFile);
+    }
+
+    g_message ("%s: glance %s (brightness %d)", __PRETTY_FUNCTION__,
+               m_glanceSupported ? "available" : "not available", m_glanceBrightness);
+}
+
+// Whether a display that is off shows the glance: the setting is on, the
+// panel has the mode, and it is a plain display off. A display that goes off
+// during a call is in OffOnCall, held off against the ear or not: no glance.
+bool DisplayManager::glanceWanted ()
+{
+    if (!m_glance || !m_glanceSupported || m_displayOn || !m_currentState)
+        return false;
+
+    const DisplayState state = currentState ();
+    return state == DisplayStateOff || state == DisplayStateOffSuspended;
+}
+
+// The compositor has no low-power panel mode: the glance is not available
+// here after all, and a display that was going to show it goes dark.
+void DisplayManager::glanceRefused ()
+{
+    g_warning ("%s: the compositor has no low-power panel mode, glance is not available", __PRETTY_FUNCTION__);
+
+    const bool wasSupported = m_glanceSupported;
+    m_glanceSupported = false;
+    m_glanceShown = false;
+
+    if (wasSupported)
+    {
+        LSError lserror;
+        LSErrorInit (&lserror);
+        if (!LSSubscriptionReply (m_service, "/control/getProperty",
+                                  "{\"returnValue\":true,\"subscribed\":true,\"glanceSupported\":false}", &lserror))
+        {
+            LSErrorPrint (&lserror, stderr);
+            LSErrorFree (&lserror);
+        }
+    }
+
+    if (!m_displayOn)
+    {
+        // The shell was told the glance would be up; it is not.
+        notifySubscribers (DISPLAY_EVENT_OFF);
+        backlightOff ();
+    }
+}
+
+bool DisplayManager::setGlance (bool enable, bool save)
+{
+    bool result = true;
+    const bool changed = (enable != m_glance);
+
+    m_glance = enable;
+
+    // Applied at once to a display that is off: the glance comes up, or goes.
+    if (changed && !m_displayOn && m_currentState && glanceWanted () != m_glanceShown)
+    {
+        notifySubscribers (DISPLAY_EVENT_OFF);
+        backlightOff ();
+    }
+
+    if (changed)
+    {
+        LSError lserror;
+        LSErrorInit (&lserror);
+        gchar *payload = g_strdup_printf ("{\"returnValue\":true,\"subscribed\":true,\"glance\":%s}",
+                                          m_glance ? "true" : "false");
+        if (!LSSubscriptionReply (m_service, "/control/getProperty", payload, &lserror))
+        {
+            LSErrorPrint (&lserror, stderr);
+            LSErrorFree (&lserror);
+        }
+        g_free (payload);
+    }
+
+    if (save)
+    {
+        LSError lserror;
+        LSErrorInit (&lserror);
+        gchar *payload = g_strdup_printf ("{\"appId\":\"com.palm.display\",\"key\":\"glance\",\"value\":{\"glance\":%s}}",
+                                          m_glance ? "true" : "false");
+        result = LSCallOneReply (m_service, URI_PREFS_SET, payload, NULL, NULL, NULL, &lserror);
+        g_free (payload);
+        if (!result)
+        {
+            LSErrorPrint (&lserror, stderr);
+            LSErrorFree (&lserror);
+        }
+    }
+
+    return result;
+}
+
+/*
  * The proximity sensor and the wake gesture.
  *
  * A gesture from a pocket or a bag must not light the display, and the
@@ -3837,11 +4034,21 @@ void DisplayManager::backlightOff()
         g_message("%s: LedControlKeypadAndDisplay returns NULL", __PRETTY_FUNCTION__);
         // no backlight controller: treat the backlight as off right away so
         // the panel still gets blanked and suspend is not vetoed forever
+        m_glanceShown = glanceWanted();
         backlightOffCallback(this);
         return;
     }
 
-    lcKeypadAndDisplay->setBrightness(0, -1, &DisplayManager::backlightOffCallback, this);
+    // With the glance the panel stays lit, dimly: it goes into its low-power
+    // mode instead of off (backlightOffCallback). m_backlightIsOn still goes
+    // false there, as the display is off as far as everything else goes.
+    // setBrightness(keypad, display): a display level of -1 is off. The
+    // glance is never brighter than the display was: in a dark room the light
+    // sensor has the display well under GlanceBrightness.
+    m_glanceShown = glanceWanted();
+    const int glanceLevel = std::max(1, std::min(m_glanceBrightness, (int) getDisplayBrightness()));
+    lcKeypadAndDisplay->setBrightness(0, m_glanceShown ? glanceLevel : -1,
+                                      &DisplayManager::backlightOffCallback, this);
 }
 
 void DisplayManager::backlightOffCallback (void *ctx)
@@ -3887,11 +4094,20 @@ void DisplayManager::updateCompositorDisplayState(bool on)
         m_compositorCallToken = LSMESSAGE_TOKEN_INVALID;
     }
 
+    // Off with the glance up is the panel's low-power mode: the compositor's
+    // "doze". Not "dozeSuspend": the shell redraws the glance, and each
+    // frame takes the panel from doze-suspend back to doze. Panels blank on
+    // that step (the s6e3fa7 in sargo: its LP1 command is display-off, and
+    // display-on comes only with a change of brightness bin), so the glance
+    // would be gone after its first redraw.
+    const bool doze = !on && m_glanceShown;
     m_compositorPendingOn = on;
-    g_message("%s: asking the compositor to turn the panel %s", __PRETTY_FUNCTION__, on ? "on" : "off");
+    m_compositorPendingDoze = doze;
+    const char *state = on ? "on" : (doze ? "doze" : "off");
+    g_message("%s: asking the compositor to turn the panel %s", __PRETTY_FUNCTION__, state);
 
     if (!LSCallOneReply(m_service, URI_COMPOSITOR_SET_DISPLAY_STATE,
-                        on ? "{\"state\":\"on\"}" : "{\"state\":\"off\"}",
+                        on ? "{\"state\":\"on\"}" : (doze ? "{\"state\":\"doze\"}" : "{\"state\":\"off\"}"),
                         DisplayManager::compositorDisplayStateCallback, this,
                         &m_compositorCallToken, &lserror)) {
         LSErrorPrint(&lserror, stderr);
@@ -3908,6 +4124,7 @@ bool DisplayManager::compositorDisplayStateCallback(LSHandle *sh, LSMessage *mes
 {
     DisplayManager *dm = (DisplayManager *)ctx;
     bool ok = false;
+    bool unsupported = false;
 
     dm->m_compositorCallToken = LSMESSAGE_TOKEN_INVALID;
 
@@ -3916,9 +4133,21 @@ bool DisplayManager::compositorDisplayStateCallback(LSHandle *sh, LSMessage *mes
     if (root) {
         json_object *label = json_object_object_get(root, "returnValue");
         ok = label && json_object_get_boolean(label);
-        if (!ok)
+        if (!ok) {
             g_warning("%s: compositor refused: %s", __PRETTY_FUNCTION__, str);
+            label = json_object_object_get(root, "errorCode");
+            unsupported = label && json_object_is_type(label, json_type_int)
+                && (json_object_get_int(label) == COMPOSITOR_ERR_UNSUPPORTED_STATE
+                    || json_object_get_int(label) == COMPOSITOR_ERR_INVALID_STATE);
+        }
         json_object_put(root);
+    }
+
+    // The panel has no low-power mode after all, or the compositor does not
+    // know the state (it left the panel on): no glance, a dark panel.
+    if (unsupported && dm->m_compositorPendingDoze) {
+        dm->glanceRefused();
+        return true;
     }
 
     dm->compositorDisplayStateDone(dm->m_compositorPendingOn, ok);
@@ -3959,7 +4188,8 @@ bool DisplayManager::compositorServiceNotification(LSHandle *sh, const char *ser
     DisplayManager *dm = (DisplayManager *)ctx;
 
     if (connected) {
-        g_message("%s: %s is up, syncing panel power (%s)", __PRETTY_FUNCTION__, serviceName, dm->m_displayOn ? "on" : "off");
+        g_message("%s: %s is up, syncing panel power (%s)", __PRETTY_FUNCTION__, serviceName,
+                  dm->m_displayOn ? "on" : (dm->m_glanceShown ? "glance" : "off"));
         dm->m_compositorDisplayOn = true;
         dm->updateCompositorDisplayState(dm->m_displayOn);
     }
@@ -4852,6 +5082,7 @@ void DisplayManager::displayOn(bool als)
 
         // power the panel up first; the backlight follows from
         // compositorDisplayStateDone (or after the bounded wait)
+        m_glanceShown = false;
         updateCompositorDisplayState(true);
     }
     else {

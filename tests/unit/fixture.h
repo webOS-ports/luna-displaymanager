@@ -42,6 +42,11 @@ struct DisplayManagerTestPeer {
     // What the main loop does when the sensor's settling time is over.
     static void fireWakeProximityTimeout(DisplayManager* dm) { dm->wakeProximityTimeout(); }
     static bool wakeProximityWatching(DisplayManager* dm) { return dm->m_wakeProximityWatching; }
+    // As if the machine's luna.conf said [Display] LowPowerDisplay.
+    static void setGlanceSupported(DisplayManager* dm, bool s) { dm->m_glanceSupported = s; }
+    static bool glanceShown(DisplayManager* dm) { return dm->m_glanceShown; }
+    static int glanceBrightness(DisplayManager* dm) { return dm->m_glanceBrightness; }
+    static void setOnCall(DisplayManager* dm, bool c) { dm->m_onCall = c; }
     // As if the sensor had been running for its settling time already.
     static void wakeProximitySettled(DisplayManager* dm) { dm->m_wakeProximitySince -= G_USEC_PER_SEC; }
     static void suspended(DisplayManager* dm, bool s) { dm->setSuspended(s); }

@@ -215,6 +215,7 @@ public:
 
     bool setMaximumBrightness (int maxBrightness, bool save=true);
     bool setTapToWake (bool enable, bool save=true);
+    bool setGlance (bool enable, bool save=true);
     int  getMaximumBrightness () { return m_maxBrightness; }
 
     void unlock();
@@ -367,12 +368,30 @@ private:
 
     SuspendBlocker<DisplayManager> m_suspendBlocker;
 
+    /* Glance: with the display off, the panel stays lit in its low-power mode
+     * (the compositor's "doze", HWC2 DOZE on Halium) at a low
+     * brightness, for the shell to show a clock on, instead of being powered
+     * down. m_glance is the user's setting. m_glanceSupported is whether the
+     * machine has such a mode: [Display] LowPowerDisplay in luna.conf or
+     * luna-platform.conf, because a hwcomposer that accepts doze does not
+     * mean the panel has a low-power mode (a video mode panel treats it as
+     * plain on), and cleared if the compositor refuses it. m_glanceShown is
+     * whether the panel is dozing with the glance up now. */
+    bool                   m_glance;
+    bool                   m_glanceSupported;
+    int                    m_glanceBrightness;
+    bool                   m_glanceShown;
+    bool glanceWanted ();
+    void readGlanceConfig ();
+    void glanceRefused ();
+
     bool m_powerKeyPressEventScheduled;
 
     // What the compositor was last told about the panel (true = on) and the
     // in-flight request, see updateCompositorDisplayState()
     bool                   m_compositorDisplayOn;
     bool                   m_compositorPendingOn;
+    bool                   m_compositorPendingDoze;
     LSMessageToken         m_compositorCallToken;
     Timer<DisplayManager>* m_compositorTimer;
 
