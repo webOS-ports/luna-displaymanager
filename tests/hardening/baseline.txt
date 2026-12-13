@@ -30,7 +30,7 @@ gcc-fanalyzer-O0: Src/DisplayManager.cpp:913:58: warning: use of possibly-NULL '
 gcc-fanalyzer-O0: Src/InputEventMonitor.cpp:38:26: warning: use of possibly-NULL 'operator new(48)' where non-null expected [CWE-690] [-Wanalyzer-possible-null-argument]
 gcc-fanalyzer-O0: Src/InputEventMonitor.cpp:62:80: warning: use of possibly-NULL 'operator new(16)' where non-null expected [CWE-690] [-Wanalyzer-possible-null-argument]
 gcc-fanalyzer-O0: Src/InputEventMonitor.cpp:84:82: warning: use of possibly-NULL 'operator new(16)' where non-null expected [CWE-690] [-Wanalyzer-possible-null-argument]
-gcc-fanalyzer-O0: Src/Main.cpp:151:24: warning: use of possibly-NULL 'operator new(472)' where non-null expected [CWE-690] [-Wanalyzer-possible-null-argument]
+gcc-fanalyzer-O0: Src/Main.cpp:151:24: warning: use of possibly-NULL 'operator new(544)' where non-null expected [CWE-690] [-Wanalyzer-possible-null-argument]
 gcc-fanalyzer-O0: Src/DisplayManager.cpp:3893:110: warning: dereference of possibly-NULL 'operator new(40)' [CWE-690] [-Wanalyzer-possible-null-dereference]
 gcc-fanalyzer-O2: Src/AmbientLightSensor.cpp:232:80: warning: use of possibly-NULL 'operator new(16)' where non-null expected [CWE-690] [-Wanalyzer-possible-null-argument]
 gcc-fanalyzer-O2: Src/AmbientLightSensor.cpp:243:41: warning: use of possibly-NULL 'operator new(16)' where non-null expected [CWE-690] [-Wanalyzer-possible-null-argument]
@@ -46,7 +46,7 @@ gcc-fanalyzer-O2: Src/DisplayManager.cpp:913:58: warning: use of possibly-NULL '
 gcc-fanalyzer-O2: Src/InputEventMonitor.cpp:38:26: warning: use of possibly-NULL 'operator new(48)' where non-null expected [CWE-690] [-Wanalyzer-possible-null-argument]
 gcc-fanalyzer-O2: Src/InputEventMonitor.cpp:62:80: warning: use of possibly-NULL 'operator new(16)' where non-null expected [CWE-690] [-Wanalyzer-possible-null-argument]
 gcc-fanalyzer-O2: Src/InputEventMonitor.cpp:84:82: warning: use of possibly-NULL 'operator new(16)' where non-null expected [CWE-690] [-Wanalyzer-possible-null-argument]
-gcc-fanalyzer-O2: Src/Main.cpp:151:24: warning: use of possibly-NULL 'operator new(472)' where non-null expected [CWE-690] [-Wanalyzer-possible-null-argument]
+gcc-fanalyzer-O2: Src/Main.cpp:151:24: warning: use of possibly-NULL 'operator new(544)' where non-null expected [CWE-690] [-Wanalyzer-possible-null-argument]
 gcc-fanalyzer-O2: Src/DisplayManager.cpp:3893:110: warning: dereference of possibly-NULL 'operator new(40)' [CWE-690] [-Wanalyzer-possible-null-dereference]
 
 # false positive: the while condition reads it
@@ -75,6 +75,9 @@ clang-tidy: Src/Main.cpp:82: warning: multilevel pointer conversion from 'gchar 
 
 # setTimeout() cannot fail today; the check stays for when it can
 cppcheck: Src/DisplayManager.cpp:1760: style: Condition '!success' is always false [knownConditionTrueFalse]
+
+# read of the glance alarm's timerfd: exactly sizeof(uint64_t) into a uint64_t, length checked
+flawfinder: Src/DisplayManager.cpp:3895:  [1] (buffer) read:
 
 # strlen of string literals in audiodCallback's prefix compares
 flawfinder: Src/DisplayManager.cpp:1004:  [1] (buffer) strlen:

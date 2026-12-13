@@ -28,6 +28,8 @@
 
 #include <string>
 
+#include <sys/timerfd.h>
+
 // What the tests may read of DisplayManager's private state.
 struct DisplayManagerTestPeer {
     static int32_t charger(DisplayManager* dm) { return dm->m_chargerConnected; }
@@ -37,6 +39,30 @@ struct DisplayManagerTestPeer {
     static void setOnWhenConnected(DisplayManager* dm, bool on) { dm->m_onWhenConnected = on; }
     static DisplayState state(DisplayManager* dm) { return dm->currentState(); }
     static bool backlightOn(DisplayManager* dm) { return dm->m_backlightIsOn; }
+    static bool wakeGesturePending(DisplayManager* dm) { return dm->m_wakeGesturePending; }
+    static bool allowSuspend(DisplayManager* dm) { return dm->allowSuspend(); }
+    // What the main loop does when the sensor's settling time is over.
+    static void fireWakeProximityTimeout(DisplayManager* dm) { dm->wakeProximityTimeout(); }
+    static bool wakeProximityWatching(DisplayManager* dm) { return dm->m_wakeProximityWatching; }
+    // As if the machine's luna.conf said [Display] LowPowerDisplay.
+    static void setGlanceSupported(DisplayManager* dm, bool s) { dm->m_glanceSupported = s; }
+    static bool glanceShown(DisplayManager* dm) { return dm->m_glanceShown; }
+    static int glanceBrightness(DisplayManager* dm) { return dm->m_glanceBrightness; }
+    static void setOnCall(DisplayManager* dm, bool c) { dm->m_onCall = c; }
+    static bool glanceTimerRunning(DisplayManager* dm) { return dm->m_glanceAlarmArmed; }
+    static void fireGlanceTimer(DisplayManager* dm) { dm->disarmGlanceAlarm(); dm->glanceTimeoutFired(); }
+    // The timeout as the kernel would deliver it, through the timerfd.
+    static bool armGlanceAlarmMs(DisplayManager* dm, long ms)
+    {
+        struct itimerspec spec = {};
+        spec.it_value.tv_sec = ms / 1000;
+        spec.it_value.tv_nsec = (ms % 1000) * 1000000L;
+        return dm->m_glanceAlarmFd >= 0 && timerfd_settime(dm->m_glanceAlarmFd, 0, &spec, NULL) == 0;
+    }
+    static void setGlanceMinBattery(DisplayManager* dm, int p) { dm->m_glanceMinBattery = p; }
+    // As if the sensor had been running for its settling time already.
+    static void wakeProximitySettled(DisplayManager* dm) { dm->m_wakeProximitySince -= G_USEC_PER_SEC; }
+    static void suspended(DisplayManager* dm, bool s) { dm->setSuspended(s); }
     static void requestCurrentLocation(DisplayManager* dm) { dm->requestCurrentLocation(); }
     static int32_t alertState(DisplayManager* dm) { return dm->m_alertState; }
     static bool alertTimerRunning(DisplayManager* dm) { return dm->m_alertTimer->running(); }

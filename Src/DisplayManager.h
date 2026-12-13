@@ -115,6 +115,7 @@ public:
 
     void handleDisplayEvent(DisplayEvent event);
     void handleTouchEvent();
+    void handleWakeGesture();
 
     /*! \brief The user did something that should keep the display awake.
      *
@@ -213,6 +214,9 @@ public:
     int lastInternalEvent() const;
 
     bool setMaximumBrightness (int maxBrightness, bool save=true);
+    bool setTapToWake (bool enable, bool save=true);
+    bool setGlance (bool enable, bool save=true);
+    bool setGlanceTimeout (int seconds, bool save=true);
     int  getMaximumBrightness () { return m_maxBrightness; }
 
     void unlock();
@@ -287,6 +291,25 @@ private:
      * proximityOn() so a device that never takes a call never opens it. */
     QProximitySensor*      m_proximitySensor;
 
+    /* Double tap to wake: the touch panel's own wake gesture, armed through
+     * nyx (NYX_TOUCHPANEL_MODE_WAKE_GESTURE). m_tapToWake is the user's
+     * setting; m_tapToWakeSupported is whether this device's panel has the
+     * gesture; m_wakeGestureArmed is what the panel was last told, which lags
+     * the setting while the display is off (see armWakeGesture).
+     * A gesture is checked against the proximity sensor before it lights the
+     * display, with a sensor of its own that listens while the display is
+     * off and the gesture armed (see watchWakeProximity). */
+    bool                   m_tapToWake;
+    bool                   m_tapToWakeSupported;
+    bool                   m_wakeGestureArmed;
+    bool                   m_wakeGesturePending;
+    QProximitySensor*      m_wakeProximitySensor;
+    int                    m_wakeProximityReadings;   // since the sensor was started
+    bool                   m_wakeProximityCovered;    // what the last of them said
+    bool                   m_wakeProximityWatching;   // the sensor is running, start() has returned
+    gint64                 m_wakeProximitySince;      // when it was started, monotonic us
+    Timer<DisplayManager>* m_wakeProximityTimer;
+
     LSMessageToken         m_calbackOnToken;
     LSMessageToken         m_calbackOffToken;
 
@@ -346,12 +369,60 @@ private:
 
     SuspendBlocker<DisplayManager> m_suspendBlocker;
 
+    /* Glance: with the display off, the panel stays lit in its low-power mode
+     * (the compositor's "doze", HWC2 DOZE on Halium) at a low
+     * brightness, for the shell to show a clock on, instead of being powered
+     * down. m_glance is the user's setting. m_glanceSupported is whether the
+     * machine has such a mode: [Display] LowPowerDisplay in luna.conf or
+     * luna-platform.conf, because a hwcomposer that accepts doze does not
+     * mean the panel has a low-power mode (a video mode panel treats it as
+     * plain on), and cleared if the compositor refuses it. m_glanceShown is
+     * whether the panel is dozing with the glance up now.
+     *
+     * The glance is taken down, the panel powered off, while the display
+     * stays off (glanceWanted):
+     * - m_glanceTimedOut: m_glanceTimeout seconds (the user's glanceTimeout,
+     *   0 for never) after the display went off.
+     * - m_glanceDismissed: the power key, pressed with the glance up.
+     * - the proximity sensor covered: a pocket, a bag, face down. It comes
+     *   back when the sensor clears.
+     * - the battery under m_glanceMinBattery percent ([Display]
+     *   GlanceMinBattery, 0 for no limit) with no charger. It comes back
+     *   with a charger.
+     * The first two last until the display is next on. */
+    bool                   m_glance;
+    bool                   m_glanceSupported;
+    int                    m_glanceBrightness;
+    bool                   m_glanceShown;
+    int                    m_glanceTimeout;
+    bool                   m_glanceTimedOut;
+    bool                   m_glanceDismissed;
+    int                    m_glanceMinBattery;
+    /* The glance timeout runs on the kernel's alarm timer, a timerfd on
+     * CLOCK_BOOTTIME_ALARM: the device suspends with the glance up, the
+     * time it spends suspended counts, and the timeout wakes it to take the
+     * glance down. Without CAP_WAKE_ALARM, CLOCK_BOOTTIME: suspended time
+     * counts, but the timeout is only seen at the next wake. */
+    int                    m_glanceAlarmFd;
+    guint                  m_glanceAlarmSource;
+    bool                   m_glanceAlarmArmed;
+    void armGlanceAlarm (int seconds);
+    void disarmGlanceAlarm ();
+    static gboolean glanceAlarmReady (gint fd, GIOCondition condition, gpointer ctx);
+    bool glanceWanted ();
+    bool glanceWatchesProximity () const;
+    void readGlanceConfig ();
+    void glanceRefused ();
+    void refreshGlance (const char *why);
+    bool glanceTimeoutFired ();
+
     bool m_powerKeyPressEventScheduled;
 
     // What the compositor was last told about the panel (true = on) and the
     // in-flight request, see updateCompositorDisplayState()
     bool                   m_compositorDisplayOn;
     bool                   m_compositorPendingOn;
+    bool                   m_compositorPendingDoze;
     LSMessageToken         m_compositorCallToken;
     Timer<DisplayManager>* m_compositorTimer;
 
@@ -367,6 +438,13 @@ private:
     bool slider();
     bool alertTimerCallback();
     bool bannerWakeCallback();
+    int32_t touchpanelModeMask(bool keyboard) const;
+    void armWakeGesture();
+    void wakeFromGesture();
+    void watchWakeProximity(bool watch);
+    void decideWakeGesture();
+    void endWakeProximityCheck();
+    bool wakeProximityTimeout();
     int  alertRestoreState() const;
     bool updateTimeout(int timeoutInMs);
     bool setTimeout (int timeout);
@@ -454,6 +532,7 @@ private Q_SLOTS:
     void slotAirplaneModeChanged(bool change);
     void slotPostMaximumBrightness(int brightness);
     void slotProximityChanged();
+    void slotWakeProximityChanged();
 
 Q_SIGNALS:
 

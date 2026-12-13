@@ -20,6 +20,8 @@
 #include <QDebug>
 
 #include "InputEventMonitor.h"
+
+#include <linux/input.h>
 #include "HostBase.h"
 #include "InputControl.h"
 #include "DisplayManager.h"
@@ -159,7 +161,19 @@ void InputEventMonitor::readTouchpanelData()
             return;
         }
 
-        if (count > 0)
+        // The panel's own wake gesture (double tap with the display off)
+        // comes as an item with no touch in it, only the gesture key. It is
+        // not user activity: whether it lights the display is for
+        // handleWakeGesture() to say.
+        bool wakeGesture = false;
+        for (int i = 0; i < count; i++) {
+            if (touches[i].gestureKey == KEY_WAKEUP)
+                wakeGesture = true;
+        }
+
+        if (wakeGesture)
+             DisplayManager::instance()->handleWakeGesture();
+        else if (count > 0)
              DisplayManager::instance()->handleTouchEvent();
 
         nyx_device_release_event(mTouchpanelHandle, event_handle);
