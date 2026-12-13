@@ -47,6 +47,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <ctime>
 #include <climits>
 
 #include <sys/timerfd.h>
@@ -111,6 +112,8 @@
 #define URI_COMPOSITOR_SET_DISPLAY_STATE "luna://com.webos.surfacemanager/setDisplayState"
 // The compositor's answer to a panel power state it does not have.
 #define COMPOSITOR_ERR_UNSUPPORTED_STATE 109
+// How long suspend waits after a glance tick, for the shell to draw it.
+#define GLANCE_TICK_AWAKE_MS 1000
 // What a compositor that knows only "on" and "off" answers to anything else.
 #define COMPOSITOR_ERR_INVALID_STATE 107
 // Backlight level (as for maximumBrightness) while the glance is up, unless
@@ -270,6 +273,11 @@ DisplayManager::DisplayManager()
     , m_glanceAlarmFd(-1)
     , m_glanceAlarmSource(0)
     , m_glanceAlarmArmed(false)
+    , m_glanceDozeSuspend(false)
+    , m_glanceTickFd(-1)
+    , m_glanceTickSource(0)
+    , m_glanceTickArmed(false)
+    , m_glanceTickAwake(0)
     , m_wakeGestureArmed(false)
     , m_wakeGesturePending(false)
     , m_wakeProximitySensor(NULL)
@@ -1810,6 +1818,11 @@ bool DisplayManager::notifySubscribers(int type, sptr<Event> event)
             notification = g_strdup_printf ("{\"returnValue\":true,\"event\":\"displayOff\",\"glance\":%s}",
                                             glanceWanted() ? "true" : "false");
             break;
+        case DISPLAY_EVENT_GLANCE_TICK:
+            isPublic = true;
+            // A minute has turned with the glance up: the shell redraws it.
+            notification = g_strdup_printf ("{\"returnValue\":true,\"event\":\"glanceTick\"}");
+            break;
         case DISPLAY_EVENT_TIMEOUTS:
             notification = g_strdup_printf ("{\"returnValue\":true,\"event\":\"changedTimeout\",\"timeout\":%i}",
                     (m_totalTimeout) / 1000);
@@ -2759,7 +2772,7 @@ Get the status of the display.
 \endcode
 
 \param returnValue Indicates if the call was succesful.
-\param event Event that triggered this call.
+\param event Event that triggered this call. With the display off and the glance up (\e glance true on "displayOff"), "glanceTick" comes at each minute, for the shell to redraw the glance; the device is woken for it.
 \param state State of the display. "Undefined", "dimmed", "off" or "on".
 \param subscribed True if subscribed for updates.
 
@@ -2808,7 +2821,7 @@ Get the status of the display.
 \endcode
 
 \param returnValue Indicates if the call was succesful.
-\param event Event that triggered this call.
+\param event Event that triggered this call. With the display off and the glance up (\e glance true on "displayOff"), "glanceTick" comes at each minute, for the shell to redraw the glance; the device is woken for it.
 \param state State of the display. "Undefined", "dimmed", "off" or "on".
 \param timeout Time in seconds after which the display turns off.
 \param blockDisplay True if display \e state is blocked from changes.
@@ -3209,6 +3222,18 @@ DisplayManager::~DisplayManager()
     if (m_glanceAlarmSource) {
         g_source_remove(m_glanceAlarmSource);
         m_glanceAlarmSource = 0;
+    }
+    if (m_glanceTickAwake) {
+        g_source_remove(m_glanceTickAwake);
+        m_glanceTickAwake = 0;
+    }
+    if (m_glanceTickSource) {
+        g_source_remove(m_glanceTickSource);
+        m_glanceTickSource = 0;
+    }
+    if (m_glanceTickFd >= 0) {
+        close(m_glanceTickFd);
+        m_glanceTickFd = -1;
     }
     if (m_glanceAlarmFd >= 0) {
         close(m_glanceAlarmFd);
@@ -3750,6 +3775,9 @@ bool DisplayManager::setTapToWake (bool enable, bool save)
  *
  *   LowPowerDisplay=true    the panel can stay lit in a low-power mode
  *   GlanceBrightness=10     backlight level while it does (1-100)
+ *   GlanceDozeSuspend=true  the panel holds its frame between the shell's
+ *                           redraws ("dozeSuspend"); only for a panel that
+ *                           stays lit going back to "doze" for a frame
  *
  * It is not asked of the compositor: a hwcomposer accepts doze on panels that
  * have no such mode and keeps them plainly on (a video mode panel on the
@@ -3778,6 +3806,12 @@ void DisplayManager::readGlanceConfig ()
             else
                 m_glanceBrightness = CLAMP (brightness, 1, 100);
 
+            gboolean dozeSuspend = g_key_file_get_boolean (keyFile, "Display", "GlanceDozeSuspend", &error);
+            if (error)
+                g_clear_error (&error);
+            else
+                m_glanceDozeSuspend = dozeSuspend;
+
             gint minBattery = g_key_file_get_integer (keyFile, "Display", "GlanceMinBattery", &error);
             if (error)
                 g_clear_error (&error);
@@ -3787,8 +3821,9 @@ void DisplayManager::readGlanceConfig ()
         g_key_file_free (keyFile);
     }
 
-    g_message ("%s: glance %s (brightness %d, not under %d%% battery)", __PRETTY_FUNCTION__,
-               m_glanceSupported ? "available" : "not available", m_glanceBrightness, m_glanceMinBattery);
+    g_message ("%s: glance %s (brightness %d, not under %d%% battery, %s)", __PRETTY_FUNCTION__,
+               m_glanceSupported ? "available" : "not available", m_glanceBrightness, m_glanceMinBattery,
+               m_glanceDozeSuspend ? "dozeSuspend" : "doze");
 }
 
 // Whether a display that is off shows the glance: the setting is on, the
@@ -3902,6 +3937,104 @@ gboolean DisplayManager::glanceAlarmReady (gint fd, GIOCondition condition, gpoi
     return G_SOURCE_CONTINUE;
 }
 
+// The glance comes up or goes; its clock ticks while it is up.
+void DisplayManager::setGlanceShown (bool shown)
+{
+    m_glanceShown = shown;
+    if (shown)
+        armGlanceTick ();
+    else
+        disarmGlanceTick ();
+}
+
+// Sets the tick for the start of the next minute, in absolute time, so it
+// falls on the minute however long the device slept. A change of the clock
+// cancels it (TFD_TIMER_CANCEL_ON_SET): glanceTickReady then ticks at once
+// and sets the next one by the new clock.
+void DisplayManager::armGlanceTick ()
+{
+    if (m_glanceTickFd < 0)
+    {
+        m_glanceTickFd = timerfd_create (CLOCK_REALTIME_ALARM, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (m_glanceTickFd < 0)
+        {
+            g_warning ("%s: no wake alarm (%s): the glance clock is only right while awake",
+                       __PRETTY_FUNCTION__, g_strerror (errno));
+            m_glanceTickFd = timerfd_create (CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+        }
+        if (m_glanceTickFd < 0)
+        {
+            g_warning ("%s: no timer for the glance clock (%s)", __PRETTY_FUNCTION__, g_strerror (errno));
+            return;
+        }
+        m_glanceTickSource = g_unix_fd_add (m_glanceTickFd, G_IO_IN, &DisplayManager::glanceTickReady, this);
+    }
+
+    struct timespec now = {};
+    clock_gettime (CLOCK_REALTIME, &now);
+    struct itimerspec spec = {};
+    spec.it_value.tv_sec = (now.tv_sec / 60 + 1) * 60;
+    if (timerfd_settime (m_glanceTickFd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &spec, NULL) < 0)
+    {
+        g_warning ("%s: could not set the glance clock (%s)", __PRETTY_FUNCTION__, g_strerror (errno));
+        return;
+    }
+    m_glanceTickArmed = true;
+}
+
+void DisplayManager::disarmGlanceTick ()
+{
+    if (m_glanceTickAwake)
+    {
+        g_source_remove (m_glanceTickAwake);
+        m_glanceTickAwake = 0;
+    }
+    if (!m_glanceTickArmed)
+        return;
+    m_glanceTickArmed = false;
+
+    struct itimerspec spec = {};
+    if (m_glanceTickFd >= 0 && timerfd_settime (m_glanceTickFd, 0, &spec, NULL) < 0)
+        g_warning ("%s: could not clear the glance clock (%s)", __PRETTY_FUNCTION__, g_strerror (errno));
+}
+
+void DisplayManager::glanceTicked ()
+{
+    m_glanceTickArmed = false;
+    if (!m_glanceShown)
+        return;
+
+    notifySubscribers (DISPLAY_EVENT_GLANCE_TICK);
+
+    if (m_glanceTickAwake)
+        g_source_remove (m_glanceTickAwake);
+    m_glanceTickAwake = g_timeout_add (GLANCE_TICK_AWAKE_MS, &DisplayManager::glanceTickAwakeOver, this);
+
+    armGlanceTick ();
+}
+
+gboolean DisplayManager::glanceTickReady (gint fd, GIOCondition condition, gpointer ctx)
+{
+    DisplayManager *dm = static_cast<DisplayManager *> (ctx);
+
+    // ECANCELED: the clock was changed. That is a tick too, by the new clock.
+    uint64_t expirations = 0;
+    const ssize_t got = read (fd, &expirations, sizeof (expirations));
+    if (got != (ssize_t) sizeof (expirations) && !(got < 0 && errno == ECANCELED))
+        return G_SOURCE_CONTINUE;   // disarmed since it became readable
+
+    if (dm->m_glanceTickArmed)
+        dm->glanceTicked ();
+    return G_SOURCE_CONTINUE;
+}
+
+gboolean DisplayManager::glanceTickAwakeOver (gpointer ctx)
+{
+    DisplayManager *dm = static_cast<DisplayManager *> (ctx);
+    dm->m_glanceTickAwake = 0;
+    return G_SOURCE_REMOVE;
+}
+
 // The compositor has no low-power panel mode: the glance is not available
 // here after all, and a display that was going to show it goes dark.
 void DisplayManager::glanceRefused ()
@@ -3910,7 +4043,7 @@ void DisplayManager::glanceRefused ()
 
     const bool wasSupported = m_glanceSupported;
     m_glanceSupported = false;
-    m_glanceShown = false;
+    setGlanceShown(false);
 
     if (wasSupported)
     {
@@ -4262,7 +4395,7 @@ void DisplayManager::backlightOff()
         g_message("%s: LedControlKeypadAndDisplay returns NULL", __PRETTY_FUNCTION__);
         // no backlight controller: treat the backlight as off right away so
         // the panel still gets blanked and suspend is not vetoed forever
-        m_glanceShown = glanceWanted();
+        setGlanceShown(glanceWanted());
         backlightOffCallback(this);
         return;
     }
@@ -4273,7 +4406,7 @@ void DisplayManager::backlightOff()
     // setBrightness(keypad, display): a display level of -1 is off. The
     // glance is never brighter than the display was: in a dark room the light
     // sensor has the display well under GlanceBrightness.
-    m_glanceShown = glanceWanted();
+    setGlanceShown(glanceWanted());
     const int glanceLevel = std::max(1, std::min(m_glanceBrightness, (int) getDisplayBrightness()));
     lcKeypadAndDisplay->setBrightness(0, m_glanceShown ? glanceLevel : -1,
                                       &DisplayManager::backlightOffCallback, this);
@@ -4323,21 +4456,24 @@ void DisplayManager::updateCompositorDisplayState(bool on)
     }
 
     // Off with the glance up is the panel's low-power mode: the compositor's
-    // "doze". Not "dozeSuspend": the shell redraws the glance, and each
-    // frame takes the panel from doze-suspend back to doze. Panels blank on
-    // that step (the s6e3fa7 in sargo: its LP1 command is display-off, and
-    // display-on comes only with a change of brightness bin), so the glance
-    // would be gone after its first redraw.
+    // "doze", or "dozeSuspend" where the machine says so. The shell redraws
+    // the glance each minute, and each frame takes the panel from
+    // doze-suspend back to doze. Some panels blank on that step (sargo's
+    // s6e3fa7 before its kernel sent the binned LP mode again after LP1:
+    // its LP1 command is display-off), so "doze" is the default.
     const bool doze = !on && m_glanceShown;
     m_compositorPendingOn = on;
     m_compositorPendingDoze = doze;
-    const char *state = on ? "on" : (doze ? "doze" : "off");
+    const char *dozeState = m_glanceDozeSuspend ? "dozeSuspend" : "doze";
+    const char *state = on ? "on" : (doze ? dozeState : "off");
+    gchar *request = g_strdup_printf("{\"state\":\"%s\"}", state);
     g_message("%s: asking the compositor to turn the panel %s", __PRETTY_FUNCTION__, state);
 
-    if (!LSCallOneReply(m_service, URI_COMPOSITOR_SET_DISPLAY_STATE,
-                        on ? "{\"state\":\"on\"}" : (doze ? "{\"state\":\"doze\"}" : "{\"state\":\"off\"}"),
-                        DisplayManager::compositorDisplayStateCallback, this,
-                        &m_compositorCallToken, &lserror)) {
+    const bool called = LSCallOneReply(m_service, URI_COMPOSITOR_SET_DISPLAY_STATE, request,
+                                       DisplayManager::compositorDisplayStateCallback, this,
+                                       &m_compositorCallToken, &lserror);
+    g_free(request);
+    if (!called) {
         LSErrorPrint(&lserror, stderr);
         LSErrorFree(&lserror);
         m_compositorCallToken = LSMESSAGE_TOKEN_INVALID;
@@ -5311,7 +5447,7 @@ void DisplayManager::displayOn(bool als)
 
         // power the panel up first; the backlight follows from
         // compositorDisplayStateDone (or after the bounded wait)
-        m_glanceShown = false;
+        setGlanceShown(false);
         updateCompositorDisplayState(true);
     }
     else {
@@ -5443,7 +5579,7 @@ bool DisplayManager::allowSuspend()
     // the kernel does not have to blank/unblank the panel on every attempt.
     // ... and no wake gesture is waiting for the proximity sensor's verdict.
     return currentState() == DisplayStateOff && !m_backlightIsOn && !m_compositorDisplayOn
-        && !m_wakeGesturePending;
+        && !m_wakeGesturePending && !m_glanceTickAwake;
 }
 
 
