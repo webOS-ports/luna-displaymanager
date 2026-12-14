@@ -134,6 +134,9 @@
 // Longest we wait for the compositor to confirm a panel power change
 // before carrying on (raising the backlight / allowing suspend) anyway.
 #define COMPOSITOR_REPLY_TIMEOUT_MS 500
+// Longest a lit panel waits for the shell to draw the glance before it is
+// dimmed and put in its low-power mode anyway.
+#define GLANCE_DRAW_TIMEOUT_MS 500
 
 #define DEFAULT_TIMEOUT          120
 #define DEFAULT_BRIGHTNESS       40
@@ -194,6 +197,7 @@ static LSMethod publicDisplayMethods[] = {
  * - \ref com_palm_display_control_set_property
  * - \ref com_palm_display_control_get_property
  * - \ref com_palm_display_control_status
+ * - \ref com_palm_display_control_glance_drawn
  */
 static LSMethod privateDisplayMethods[] = {
     {"setState", DisplayManager::controlSetState, LUNA_METHOD_FLAGS_NONE},
@@ -205,6 +209,7 @@ static LSMethod privateDisplayMethods[] = {
     {"setLockStatus", DisplayManager::controlSetLockStatus, LUNA_METHOD_FLAGS_NONE},
     {"alert", DisplayManager::controlAlert, LUNA_METHOD_FLAGS_NONE},
     {"notifyUserActivity", DisplayManager::controlNotifyUserActivity, LUNA_METHOD_FLAGS_NONE},
+    {"glanceDrawn", DisplayManager::controlGlanceDrawn, LUNA_METHOD_FLAGS_NONE},
     {nullptr, nullptr, LUNA_METHOD_FLAGS_NONE},
 };
 
@@ -311,6 +316,12 @@ DisplayManager::DisplayManager()
     , m_compositorPendingDoze(false)
     , m_compositorCallToken(LSMESSAGE_TOKEN_INVALID)
     , m_compositorTimer(new Timer<DisplayManager>(HostBase::instance()->masterTimer(), this, &DisplayManager::compositorTimeout))
+    , m_glanceDrawers(0)
+    , m_glanceDrawn(false)
+    , m_glanceDrawTimer(new Timer<DisplayManager>(HostBase::instance()->masterTimer(), this, &DisplayManager::glanceDrawTimeout))
+    , m_glanceFaceDrawn(false)
+    , m_compositorHeldDoze(false)
+    , m_glanceFaceTimer(new Timer<DisplayManager>(HostBase::instance()->masterTimer(), this, &DisplayManager::glanceFaceTimeout))
 {
     GMainLoop* mainLoop = HostBase::instance()->mainLoop();
 
@@ -1711,6 +1722,27 @@ send:
 
 bool DisplayManager::cancelSubscription(LSHandle *sh, LSMessage *message, void *ctx)
 {
+    // A shell that confirmed its glance draws has gone: not waited for any
+    // more, and a wait for it now ends.
+    if (0 == strcmp (LSMessageGetMethod(message), "glanceDrawn") &&
+        0 == strcmp (LSMessageGetCategory(message), "/control"))
+    {
+        DisplayManager *dm = (DisplayManager *)ctx;
+        if (dm->m_glanceDrawers > 0)
+            dm->m_glanceDrawers--;
+        if (dm->m_glanceDrawers == 0 && dm->m_glanceDrawTimer->running())
+        {
+            dm->stopGlanceDrawWait ();
+            if (!dm->m_displayOn)
+                dm->backlightOff ();
+        }
+        else if (dm->m_glanceDrawers == 0 && !dm->m_glanceFaceDrawn)
+        {
+            dm->glanceFaceDrawn ();
+        }
+        return true;
+    }
+
     // {"requestBlock": boolean, "client": string, "powerKeyBlock": boolean, "proximityEnabled": boolean}
     VALIDATE_SCHEMA_AND_RETURN(sh,
                                message,
@@ -1813,6 +1845,9 @@ bool DisplayManager::notifySubscribers(int type, sptr<Event> event)
             break;
         case DISPLAY_EVENT_OFF:
             isPublic = true;
+            // The shell draws the glance on this; see waitForGlanceDraw().
+            m_glanceDrawn = false;
+            m_glanceFaceDrawn = false;
             // "glance": the panel stays lit in its low-power mode for the
             // shell's glance, instead of going dark.
             notification = g_strdup_printf ("{\"returnValue\":true,\"event\":\"displayOff\",\"glance\":%s}",
@@ -2920,6 +2955,120 @@ bool DisplayManager::controlStatus(LSHandle *sh, LSMessage *message, void *ctx)
     return true;
 }
 
+/*!
+\page com_palm_display_control
+\n
+\section com_palm_display_control_glance_drawn glanceDrawn
+
+\e Private.
+
+com.palm.display/control/glanceDrawn
+
+The shell says the glance is on the panel. With the display going off and the
+glance coming up on a lit panel, the backlight is brought down to the glance's
+level and the panel put in its low-power mode only then, or after 500 ms
+without it. A call with \e subscribe true says the caller will confirm from
+then on, for as long as the subscription lasts; without such a subscription
+the panel does not wait.
+
+The shell may draw the glance in two steps: its black first (\e face false),
+and its face once the panel is in a doze mode (\e face true), so the face is
+never shown at the display's level. Where the machine wants "dozeSuspend",
+the panel holds "doze" until the face is drawn, or for 500 ms at most.
+
+\subsection com_palm_display_control_glance_drawn_syntax Syntax:
+\code
+{
+    "subscribe": boolean,
+    "face": boolean
+}
+\endcode
+
+\param subscribe true to say the caller confirms its glance draws; leave it out to confirm one.
+\param face false: the glance's black is drawn, its face not yet; true or left out: the glance is drawn.
+
+\subsection com_palm_display_control_glance_drawn_returns Returns:
+\code
+{
+    "returnValue": boolean,
+    "subscribed": boolean
+}
+\endcode
+*/
+bool DisplayManager::controlGlanceDrawn(LSHandle *sh, LSMessage *message, void *ctx)
+{
+    VALIDATE_SCHEMA_AND_RETURN(sh, message,
+                               SCHEMA_2(OPTIONAL(subscribe, boolean), OPTIONAL(face, boolean)));
+
+    LSError lserror;
+    LSErrorInit(&lserror);
+
+    DisplayManager *dm = ((DisplayCallbackCtx_t *)ctx)->ctx;
+
+    // Without "face" the whole glance is drawn.
+    bool face = true;
+    const char *str = LSMessageGetPayload(message);
+    json_object *root = str ? json_tokener_parse(str) : NULL;
+    if (root) {
+        json_object *label = json_object_object_get(root, "face");
+        const bool bad = label && !json_object_is_type(label, json_type_boolean);
+        if (label && !bad)
+            face = json_object_get_boolean(label);
+        json_object_put(root);
+        if (bad) {
+            if (!LSMessageReply(sh, message,
+                                "{\"returnValue\":false,\"errorCode\":58,\"errorText\":\"'face' must be a boolean\"}",
+                                &lserror)) {
+                LSErrorPrint(&lserror, stderr);
+                LSErrorFree(&lserror);
+            }
+            return true;
+        }
+    }
+
+    bool subscribed = false;
+    if (LSMessageIsSubscription(message))
+    {
+        if (!LSSubscriptionProcess(sh, message, &subscribed, &lserror))
+        {
+            LSErrorFree(&lserror);
+            subscribed = false;
+        }
+        if (subscribed)
+            dm->m_glanceDrawers++;
+    }
+    else if (!dm->m_displayOn)
+    {
+        if (!dm->m_glanceDrawn)
+        {
+            dm->m_glanceDrawn = true;
+            if (face)
+                dm->m_glanceFaceDrawn = true;
+            // backlightOff() is still waiting for the frame: carry on.
+            if (dm->m_glanceDrawTimer->running())
+                dm->backlightOff();
+            // Or the panel is already holding "doze" for the face (the glance
+            // came up on a dark panel, where nothing waits for the first frame).
+            else if (face)
+                dm->glanceFaceDrawn();
+        }
+        else if (face && !dm->m_glanceFaceDrawn)
+        {
+            dm->glanceFaceDrawn();
+        }
+    }
+
+    gchar *reply = g_strdup_printf("{\"returnValue\":true,\"subscribed\":%s}",
+                                   subscribed ? "true" : "false");
+    if (!LSMessageReply(sh, message, reply, &lserror))
+    {
+        LSErrorPrint(&lserror, stderr);
+        LSErrorFree(&lserror);
+    }
+    g_free(reply);
+    return true;
+}
+
 bool DisplayManager::controlLockStatus(LSHandle *sh, LSMessage *message, void *ctx)
 {
     SUBSCRIBE_SCHEMA_RETURN(sh, message);
@@ -3243,6 +3392,16 @@ DisplayManager::~DisplayManager()
         m_compositorTimer->stop();
         delete m_compositorTimer;
         m_compositorTimer = NULL;
+    }
+    if (m_glanceDrawTimer) {
+        m_glanceDrawTimer->stop();
+        delete m_glanceDrawTimer;
+        m_glanceDrawTimer = NULL;
+    }
+    if (m_glanceFaceTimer) {
+        m_glanceFaceTimer->stop();
+        delete m_glanceFaceTimer;
+        m_glanceFaceTimer = NULL;
     }
 
     // Clean up AmbientLightSensor
@@ -4387,6 +4546,10 @@ bool DisplayManager::touchPanelOffCallback (LSHandle *sh, LSMessage *message, vo
 
 void DisplayManager::backlightOff()
 {
+    // The glance on a still lit panel: not before the shell has drawn it.
+    if (waitForGlanceDraw())
+        return;
+
     // turn vsync off before turning the display off to avoid having the driver hang at swapBuffers
     changeVsyncControl(false);
 
@@ -4464,7 +4627,10 @@ void DisplayManager::updateCompositorDisplayState(bool on)
     const bool doze = !on && m_glanceShown;
     m_compositorPendingOn = on;
     m_compositorPendingDoze = doze;
-    const char *dozeState = m_glanceDozeSuspend ? "dozeSuspend" : "doze";
+    // With a shell that confirms its draws, "doze" until the glance's face
+    // is on the panel: see glanceFaceDrawn().
+    m_compositorHeldDoze = doze && m_glanceDozeSuspend && m_glanceDrawers > 0 && !m_glanceFaceDrawn;
+    const char *dozeState = (m_glanceDozeSuspend && !m_compositorHeldDoze) ? "dozeSuspend" : "doze";
     const char *state = on ? "on" : (doze ? dozeState : "off");
     gchar *request = g_strdup_printf("{\"state\":\"%s\"}", state);
     g_message("%s: asking the compositor to turn the panel %s", __PRETTY_FUNCTION__, state);
@@ -4515,6 +4681,10 @@ bool DisplayManager::compositorDisplayStateCallback(LSHandle *sh, LSMessage *mes
     }
 
     dm->compositorDisplayStateDone(dm->m_compositorPendingOn, ok);
+
+    // The face was drawn while the compositor took the held "doze".
+    if (dm->m_glanceFaceDrawn && dm->m_glanceFaceTimer->running())
+        dm->glanceFaceDrawn();
     return true;
 }
 
@@ -4526,6 +4696,95 @@ bool DisplayManager::compositorTimeout()
         m_compositorCallToken = LSMESSAGE_TOKEN_INVALID;
     }
     compositorDisplayStateDone(m_compositorPendingOn, false);
+    return false;
+}
+
+/*
+ * The glance's first frame.
+ *
+ * The display going off with the glance up is announced to the shell
+ * (displayOff, "glance": true) and the backlight is then brought down to the
+ * glance's level and the panel put in its low-power mode. Done at once, the
+ * panel holds what it showed before, the lock screen or an application,
+ * dimmed, for as long as the shell takes to draw the glance: a bus round
+ * trip and a frame, about 60 ms on a Pixel 3a, and plain to see. So with the
+ * panel still lit, the backlight and the panel wait for the shell to say the
+ * glance is on it (control/glanceDrawn), for GLANCE_DRAW_TIMEOUT_MS at most.
+ *
+ * Only where a shell has said it will confirm, with a glanceDrawn
+ * subscription, which ends with the shell: a shell that knows nothing of it
+ * is not waited for. And not when the glance comes up on a dark panel (back
+ * from a covered proximity sensor, the setting switched on): the compositor
+ * draws nothing while the panel is off, so there is nothing to wait for.
+ *
+ * Returns true while waiting: backlightOff() is called again when the shell
+ * has drawn, or the wait runs out.
+ */
+bool DisplayManager::waitForGlanceDraw ()
+{
+    const bool wait = !m_displayOn && m_backlightIsOn && m_glanceDrawers > 0
+                      && !m_glanceDrawn && glanceWanted ();
+    if (!wait)
+    {
+        stopGlanceDrawWait ();
+        return false;
+    }
+
+    if (!m_glanceDrawTimer->running())
+        m_glanceDrawTimer->start(GLANCE_DRAW_TIMEOUT_MS);
+    return true;
+}
+
+void DisplayManager::stopGlanceDrawWait ()
+{
+    if (m_glanceDrawTimer && m_glanceDrawTimer->running())
+        m_glanceDrawTimer->stop();
+    if (m_glanceFaceTimer && m_glanceFaceTimer->running())
+        m_glanceFaceTimer->stop();
+}
+
+bool DisplayManager::glanceDrawTimeout ()
+{
+    g_warning ("%s: the shell did not draw the glance within %d ms, dimming anyway",
+               __PRETTY_FUNCTION__, GLANCE_DRAW_TIMEOUT_MS);
+    m_glanceDrawn = true;
+    if (!m_displayOn)
+        backlightOff ();
+    return false;
+}
+
+/*
+ * The glance's face. Drawn by the shell on a panel outside its low-power
+ * mode, the face shows at the display's level and then at the low-power
+ * mode's own, which a Pixel 3a's panel shows as a step in brightness. So a
+ * shell that confirms draws the glance's black first ({"face": false}),
+ * and its face once the panel is in a doze mode ({"face": true}).
+ *
+ * In "dozeSuspend" a frame takes the panel to doze for the frame and back
+ * again, which shows too. So where the machine wants "dozeSuspend", the
+ * panel goes to "doze" first (m_compositorHeldDoze), and to "dozeSuspend"
+ * when the face is drawn, or after GLANCE_DRAW_TIMEOUT_MS. A confirmation
+ * without "face" says the whole glance is drawn.
+ */
+void DisplayManager::glanceFaceDrawn ()
+{
+    m_glanceFaceDrawn = true;
+    if (m_glanceFaceTimer->running())
+        m_glanceFaceTimer->stop();
+    // Only once the compositor has the held "doze": its reply carries on
+    // from compositorDisplayStateDone() otherwise.
+    if (m_compositorHeldDoze && m_compositorCallToken == LSMESSAGE_TOKEN_INVALID
+            && !m_displayOn && m_glanceShown)
+        updateCompositorDisplayState (false);
+}
+
+bool DisplayManager::glanceFaceTimeout ()
+{
+    // Drawn already when the compositor's reply did not come.
+    if (!m_glanceFaceDrawn)
+        g_warning ("%s: the shell did not draw the glance's face within %d ms, suspending the panel anyway",
+               __PRETTY_FUNCTION__, GLANCE_DRAW_TIMEOUT_MS);
+    glanceFaceDrawn ();
     return false;
 }
 
@@ -4543,6 +4802,14 @@ void DisplayManager::compositorDisplayStateDone(bool on, bool confirmed)
     // again while we waited)
     if (on && m_displayOn)
         displayOnCallback(NULL, NULL, this);
+
+    // "doze" held for the glance's face: "dozeSuspend" once it is drawn
+    // (glanceFaceDrawn(); compositorDisplayStateCallback() for a face drawn
+    // before the compositor answered), or after GLANCE_DRAW_TIMEOUT_MS. Not
+    // from here: this is also updateCompositorDisplayState()'s failure path.
+    if (!on && m_compositorHeldDoze && !m_displayOn && m_glanceShown
+            && !m_glanceFaceTimer->running())
+        m_glanceFaceTimer->start(GLANCE_DRAW_TIMEOUT_MS);
 }
 
 // The compositor (re)started: its panel power state is back to "on", so
@@ -5432,6 +5699,7 @@ void DisplayManager::displayOn(bool als)
     m_displayOn = true;
     watchWakeProximity (false);
     disarmGlanceAlarm ();
+    stopGlanceDrawWait ();
 
     g_message("%s", __PRETTY_FUNCTION__);
 

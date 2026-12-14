@@ -156,6 +156,7 @@ public:
     static bool controlSetState(LSHandle *sh, LSMessage *message, void *ctx);
     static bool cancelSubscription(LSHandle *sh, LSMessage *message, void *ctx);
     static bool controlStatus(LSHandle *sh, LSMessage *message, void *ctx);
+    static bool controlGlanceDrawn(LSHandle *sh, LSMessage *message, void *ctx);
     static bool controlGetProperty(LSHandle *sh, LSMessage *message, void *ctx);
     static bool controlSetProperty(LSHandle *sh, LSMessage *message, void *ctx);
     static bool controlCallStatus(LSHandle *sh, LSMessage *message, void *ctx);
@@ -444,6 +445,20 @@ private:
     LSMessageToken         m_compositorCallToken;
     Timer<DisplayManager>* m_compositorTimer;
 
+    // The glance on a lit panel is dimmed and put in the panel's low-power
+    // mode only once the shell has drawn it (control/glanceDrawn), where a
+    // shell has said it confirms (a glanceDrawn subscription); see
+    // waitForGlanceDraw().
+    int                    m_glanceDrawers;
+    bool                   m_glanceDrawn;
+    Timer<DisplayManager>* m_glanceDrawTimer;
+    // With such a shell and [Display] GlanceDozeSuspend, the panel goes to
+    // "doze" first and to "dozeSuspend" only once the glance's face is drawn
+    // too; see glanceFaceDrawn().
+    bool                   m_glanceFaceDrawn;
+    bool                   m_compositorHeldDoze;
+    Timer<DisplayManager>* m_glanceFaceTimer;
+
     bool off (sptr<Event> event = 0);
     bool on (sptr<Event> event = 0);
     bool dim (sptr<Event> event = 0);
@@ -517,6 +532,11 @@ private:
     void updateCompositorDisplayState(bool on);
     void compositorDisplayStateDone(bool on, bool confirmed);
     bool compositorTimeout();
+    bool waitForGlanceDraw();
+    void stopGlanceDrawWait();
+    bool glanceDrawTimeout();
+    bool glanceFaceTimeout();
+    void glanceFaceDrawn();
     static bool compositorDisplayStateCallback(LSHandle *sh, LSMessage *message, void *ctx);
     static bool compositorServiceNotification(LSHandle *sh, const char *serviceName, bool connected, void *ctx);
 

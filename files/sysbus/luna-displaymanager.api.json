@@ -9,7 +9,8 @@
         "com.palm.display/control/setLockStatus",
         "com.palm.display/control/alert",
         "com.palm.ambientLightSensor/control/status",
-        "com.palm.display/control/notifyUserActivity"
+        "com.palm.display/control/notifyUserActivity",
+        "com.palm.display/control/glanceDrawn"
     ],
     "display.query": [
         "com.palm.display/status",
@@ -28,7 +29,8 @@
         "com.palm.display/control/setLockStatus",
         "com.palm.display/control/alert",
         "com.palm.ambientLightSensor/control/status",
-        "com.palm.display/control/notifyUserActivity"
+        "com.palm.display/control/notifyUserActivity",
+        "com.palm.display/control/glanceDrawn"
     ],
     "service.communication": [
         "com.palm.display/status",
