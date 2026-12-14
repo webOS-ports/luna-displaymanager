@@ -47,6 +47,15 @@ struct DisplayManagerTestPeer {
     // As if the machine's luna.conf said [Display] LowPowerDisplay.
     static void setGlanceSupported(DisplayManager* dm, bool s) { dm->m_glanceSupported = s; }
     static bool glanceShown(DisplayManager* dm) { return dm->m_glanceShown; }
+    // The wait for the shell to draw the glance on a lit panel.
+    static bool glanceDrawWaiting(DisplayManager* dm) { return dm->m_glanceDrawTimer->running(); }
+    static void fireGlanceDrawTimer(DisplayManager* dm) { dm->stopGlanceDrawWait(); dm->glanceDrawTimeout(); }
+    static int glanceDrawers(DisplayManager* dm) { return dm->m_glanceDrawers; }
+    // The wait for the glance's face, with "doze" held.
+    static bool glanceFaceWaiting(DisplayManager* dm) { return dm->m_glanceFaceTimer->running(); }
+    static void fireGlanceFaceTimer(DisplayManager* dm) { dm->m_glanceFaceTimer->stop(); dm->glanceFaceTimeout(); }
+    // The compositor's reply not coming in time.
+    static void fireCompositorTimer(DisplayManager* dm) { dm->m_compositorTimer->stop(); dm->compositorTimeout(); }
     static int glanceBrightness(DisplayManager* dm) { return dm->m_glanceBrightness; }
     static void setOnCall(DisplayManager* dm, bool c) { dm->m_onCall = c; }
     static bool glanceTimerRunning(DisplayManager* dm) { return dm->m_glanceAlarmArmed; }

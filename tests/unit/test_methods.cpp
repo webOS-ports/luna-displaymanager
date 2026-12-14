@@ -65,6 +65,7 @@ const Method kMethods[] = {
     {"/control", "setLockStatus"},
     {"/control", "alert"},
     {"/control", "notifyUserActivity"},
+    {"/control", "glanceDrawn"},
 };
 
 json_object* parse(const std::string& s)

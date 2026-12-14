@@ -680,3 +680,305 @@ TEST_F(GlanceTest, MachineCanHaveTheGlanceInDozeSuspend)
     EXPECT_EQ("{\"state\":\"dozeSuspend\"}", lastPanelRequest());
     EXPECT_TRUE(Peer::glanceShown(dm));
 }
+
+// The glance's first frame. A shell that confirms its draws (a glanceDrawn
+// subscription) gets the glance onto the still lit panel before the panel is
+// dimmed and put in its low-power mode: done at once, the panel holds the
+// screen it showed before, dimmed, until the glance replaces it.
+class GlanceDrawTest : public GlanceTest {
+protected:
+    void SetUp() override
+    {
+        GlanceTest::SetUp();
+        Peer::setGlanceSupported(dm, true);
+        auto r = call("/control", "glanceDrawn", "{\"subscribe\":true}", true, kShell);
+        ASSERT_FALSE(r.replies.empty());
+        EXPECT_EQ(1, boolField(r.replies.back(), "subscribed"));
+        ASSERT_EQ(1, Peer::glanceDrawers(dm));
+        displayOnFirst();
+    }
+
+    void shellDrew() { call("/control", "glanceDrawn", "{}", false, kShell); }
+
+    static constexpr const char* kShell = "com.webos.surfacemanager";
+};
+
+TEST_F(GlanceDrawTest, PanelWaitsForTheShellToDraw)
+{
+    setState("off");
+
+    // The shell is told, the panel left as it is.
+    auto off = displayOffPosts();
+    ASSERT_EQ(1u, off.size());
+    EXPECT_EQ(1, boolField(off[0], "glance"));
+    EXPECT_EQ("", lastPanelRequest());
+    EXPECT_TRUE(Peer::backlightOn(dm));
+    EXPECT_TRUE(Peer::glanceDrawWaiting(dm));
+    EXPECT_FALSE(Peer::allowSuspend(dm));
+
+    shellDrew();
+    EXPECT_EQ("{\"state\":\"doze\"}", lastPanelRequest());
+    EXPECT_FALSE(Peer::backlightOn(dm));
+    EXPECT_FALSE(Peer::glanceDrawWaiting(dm));
+    compositorReplies("{\"returnValue\":true}");
+    EXPECT_TRUE(Peer::allowSuspend(dm));
+}
+
+TEST_F(GlanceDrawTest, WaitRunsOut)
+{
+    setState("off");
+    EXPECT_EQ("", lastPanelRequest());
+
+    Peer::fireGlanceDrawTimer(dm);
+    EXPECT_EQ("{\"state\":\"doze\"}", lastPanelRequest());
+    EXPECT_TRUE(Peer::glanceShown(dm));
+
+    // A confirmation after that changes nothing.
+    fakebus::clearRecords();
+    shellDrew();
+    EXPECT_EQ("", lastPanelRequest());
+}
+
+TEST_F(GlanceDrawTest, ShellGoneEndsTheWait)
+{
+    setState("off");
+    EXPECT_EQ("", lastPanelRequest());
+
+    EXPECT_EQ(1, fakebus::dropSubscriber(kShell));
+    EXPECT_EQ(0, Peer::glanceDrawers(dm));
+    EXPECT_EQ("{\"state\":\"doze\"}", lastPanelRequest());
+    EXPECT_FALSE(Peer::glanceDrawWaiting(dm));
+
+    // And the next display off does not wait at all.
+    compositorReplies("{\"returnValue\":true}");
+    displayOnFirst();
+    setState("off");
+    EXPECT_EQ("{\"state\":\"doze\"}", lastPanelRequest());
+}
+
+TEST_F(GlanceDrawTest, DisplayOnDuringTheWait)
+{
+    setState("off");
+    setState("on");
+    EXPECT_FALSE(Peer::glanceDrawWaiting(dm));
+    EXPECT_TRUE(Peer::backlightOn(dm));
+
+    // The panel was never put to doze; a late confirmation does not either.
+    shellDrew();
+    for (const auto& c : fakebus::callsTo(kSetDisplayState))
+        EXPECT_NE("{\"state\":\"doze\"}", c.payload);
+}
+
+TEST_F(GlanceDrawTest, EveryDisplayOffWaitsAgain)
+{
+    setState("off");
+    shellDrew();
+    compositorReplies("{\"returnValue\":true}");
+    displayOnFirst();
+
+    setState("off");
+    EXPECT_EQ("", lastPanelRequest());
+    EXPECT_TRUE(Peer::glanceDrawWaiting(dm));
+    shellDrew();
+    EXPECT_EQ("{\"state\":\"doze\"}", lastPanelRequest());
+}
+
+TEST_F(GlanceDrawTest, NoWaitWithoutTheGlance)
+{
+    setState("off");
+    shellDrew();
+    compositorReplies("{\"returnValue\":true}");
+    displayOnFirst();
+
+    call("/control", "setProperty", "{\"glance\":false}");
+    fakebus::clearRecords();
+    setState("off");
+    EXPECT_EQ("{\"state\":\"off\"}", lastPanelRequest());
+    EXPECT_FALSE(Peer::glanceDrawWaiting(dm));
+}
+
+// Coming up on a dark panel there is nothing to wait for: the compositor
+// draws nothing while the panel is off.
+TEST_F(GlanceDrawTest, NoWaitOnADarkPanel)
+{
+    call("/control", "setProperty", "{\"glance\":false}");
+    setState("off");
+    compositorReplies("{\"returnValue\":true}");
+    fakebus::clearRecords();
+
+    call("/control", "setProperty", "{\"glance\":true}");
+    EXPECT_EQ("{\"state\":\"doze\"}", lastPanelRequest());
+    EXPECT_FALSE(Peer::glanceDrawWaiting(dm));
+}
+
+// The glance's face. The shell draws the glance's black first, says so with
+// {"face": false}, and draws its face once the panel is in a doze mode,
+// {"face": true}. Where the machine wants "dozeSuspend", the panel holds
+// "doze" until the face is drawn: a frame in doze-suspend takes the panel
+// to doze and back, which shows.
+class GlanceFaceTest : public GlanceDrawTest {
+protected:
+    void SetUp() override
+    {
+        GlanceDrawTest::SetUp();
+        Peer::setGlanceDozeSuspend(dm, true);
+    }
+
+    void shellDrewBlack() { call("/control", "glanceDrawn", "{\"face\":false}", false, kShell); }
+    void shellDrewFace() { call("/control", "glanceDrawn", "{\"face\":true}", false, kShell); }
+};
+
+TEST_F(GlanceFaceTest, DozeHeldUntilTheFaceIsDrawn)
+{
+    setState("off");
+    EXPECT_EQ("", lastPanelRequest());
+
+    shellDrewBlack();
+    EXPECT_FALSE(Peer::backlightOn(dm));
+    EXPECT_EQ("{\"state\":\"doze\"}", lastPanelRequest());
+    EXPECT_FALSE(Peer::glanceFaceWaiting(dm));
+    compositorReplies("{\"returnValue\":true}");
+    EXPECT_TRUE(Peer::glanceFaceWaiting(dm));
+
+    shellDrewFace();
+    EXPECT_EQ("{\"state\":\"dozeSuspend\"}", lastPanelRequest());
+    EXPECT_FALSE(Peer::glanceFaceWaiting(dm));
+    compositorReplies("{\"returnValue\":true}");
+    EXPECT_TRUE(Peer::allowSuspend(dm));
+    EXPECT_EQ(2u, fakebus::callsTo(kSetDisplayState).size());
+}
+
+TEST_F(GlanceFaceTest, FaceWaitRunsOut)
+{
+    setState("off");
+    shellDrewBlack();
+    compositorReplies("{\"returnValue\":true}");
+    ASSERT_TRUE(Peer::glanceFaceWaiting(dm));
+
+    Peer::fireGlanceFaceTimer(dm);
+    EXPECT_EQ("{\"state\":\"dozeSuspend\"}", lastPanelRequest());
+}
+
+// A shell that confirms once, without "face", has drawn the whole glance.
+TEST_F(GlanceFaceTest, WholeGlanceGoesStraightToDozeSuspend)
+{
+    setState("off");
+    shellDrew();
+    EXPECT_EQ("{\"state\":\"dozeSuspend\"}", lastPanelRequest());
+    compositorReplies("{\"returnValue\":true}");
+    EXPECT_FALSE(Peer::glanceFaceWaiting(dm));
+}
+
+// The face drawn before the compositor answered the "doze": on with the
+// reply.
+TEST_F(GlanceFaceTest, FaceBeforeTheCompositorAnswers)
+{
+    setState("off");
+    shellDrewBlack();
+    ASSERT_EQ("{\"state\":\"doze\"}", lastPanelRequest());
+    shellDrewFace();
+    EXPECT_EQ(1u, fakebus::callsTo(kSetDisplayState).size());
+
+    compositorReplies("{\"returnValue\":true}");
+    EXPECT_EQ("{\"state\":\"dozeSuspend\"}", lastPanelRequest());
+    EXPECT_FALSE(Peer::glanceFaceWaiting(dm));
+}
+
+// The face drawn, and the compositor never answering the "doze": on once
+// the face wait runs out.
+TEST_F(GlanceFaceTest, FaceDrawnCompositorSilent)
+{
+    setState("off");
+    shellDrewBlack();
+    ASSERT_EQ("{\"state\":\"doze\"}", lastPanelRequest());
+    shellDrewFace();
+    Peer::fireCompositorTimer(dm);
+    EXPECT_EQ(1u, fakebus::callsTo(kSetDisplayState).size());
+    ASSERT_TRUE(Peer::glanceFaceWaiting(dm));
+
+    Peer::fireGlanceFaceTimer(dm);
+    EXPECT_EQ("{\"state\":\"dozeSuspend\"}", lastPanelRequest());
+}
+
+TEST_F(GlanceFaceTest, DisplayOnEndsTheFaceWait)
+{
+    setState("off");
+    shellDrewBlack();
+    compositorReplies("{\"returnValue\":true}");
+    ASSERT_TRUE(Peer::glanceFaceWaiting(dm));
+
+    setState("on");
+    EXPECT_FALSE(Peer::glanceFaceWaiting(dm));
+    compositorReplies("{\"returnValue\":true}");
+    fakebus::clearRecords();
+    shellDrewFace();
+    EXPECT_EQ("", lastPanelRequest());
+}
+
+TEST_F(GlanceFaceTest, ShellGoneEndsTheFaceWait)
+{
+    setState("off");
+    shellDrewBlack();
+    compositorReplies("{\"returnValue\":true}");
+    ASSERT_TRUE(Peer::glanceFaceWaiting(dm));
+
+    EXPECT_EQ(1, fakebus::dropSubscriber(kShell));
+    EXPECT_EQ("{\"state\":\"dozeSuspend\"}", lastPanelRequest());
+    EXPECT_FALSE(Peer::glanceFaceWaiting(dm));
+}
+
+// Up on a dark panel there is no first frame to wait for, but the face is
+// still drawn in "doze".
+TEST_F(GlanceFaceTest, DarkPanelHoldsDozeForTheFace)
+{
+    call("/control", "setProperty", "{\"glance\":false}");
+    setState("off");
+    compositorReplies("{\"returnValue\":true}");
+    fakebus::clearRecords();
+
+    call("/control", "setProperty", "{\"glance\":true}");
+    EXPECT_EQ("{\"state\":\"doze\"}", lastPanelRequest());
+    compositorReplies("{\"returnValue\":true}");
+
+    shellDrewBlack();
+    EXPECT_EQ(1u, fakebus::callsTo(kSetDisplayState).size());
+    shellDrewFace();
+    EXPECT_EQ("{\"state\":\"dozeSuspend\"}", lastPanelRequest());
+}
+
+// The same, with only the face confirmed.
+TEST_F(GlanceFaceTest, DarkPanelFaceAlone)
+{
+    call("/control", "setProperty", "{\"glance\":false}");
+    setState("off");
+    compositorReplies("{\"returnValue\":true}");
+    fakebus::clearRecords();
+
+    call("/control", "setProperty", "{\"glance\":true}");
+    compositorReplies("{\"returnValue\":true}");
+    shellDrewFace();
+    EXPECT_EQ("{\"state\":\"dozeSuspend\"}", lastPanelRequest());
+}
+
+TEST_F(GlanceFaceTest, FaceMustBeABoolean)
+{
+    auto r = call("/control", "glanceDrawn", "{\"face\":\"yes\"}", false, kShell);
+    ASSERT_FALSE(r.replies.empty());
+    EXPECT_EQ(0, boolField(r.replies.back(), "returnValue"));
+}
+
+TEST_F(GlanceFaceTest, EveryDisplayOffHoldsDozeAgain)
+{
+    setState("off");
+    shellDrewBlack();
+    compositorReplies("{\"returnValue\":true}");
+    shellDrewFace();
+    compositorReplies("{\"returnValue\":true}");
+    displayOnFirst();
+
+    setState("off");
+    shellDrewBlack();
+    EXPECT_EQ("{\"state\":\"doze\"}", lastPanelRequest());
+    compositorReplies("{\"returnValue\":true}");
+    EXPECT_TRUE(Peer::glanceFaceWaiting(dm));
+}
