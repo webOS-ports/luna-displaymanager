@@ -442,3 +442,121 @@ TEST_F(EarlyUnlockTest, TheDisplayGoingOffMeanwhileDropsIt)
     EXPECT_EQ(Peer::lockState(dm), DisplayLockLocked);
     EXPECT_EQ(Peer::state(dm), before);
 }
+
+/*
+ * A display lit over the bus keeps the lock screen up, on a charger and with
+ * no passcode too, and so does one lit by a call or a home key. "On a charger"
+ * used to count as unlocked for all of them, as it does for the power key, and a
+ * notification coming in on a charging device showed whatever application was
+ * open.
+ */
+class LitOverTheBusTest : public UnlockTest {
+protected:
+    void SetUp() override
+    {
+        UnlockTest::SetUp();
+        authSays("none");
+        fakebus::emitSignal("/com/palm/power", "chargerStatus",
+                            "{\"type\":\"usb\",\"name\":\"usb\",\"connected\":true,"
+                            "\"current_mA\":500,\"message_source\":\"batteryd\"}");
+        ASSERT_TRUE(dm->isUSBCharging());
+        state("off");
+        ASSERT_EQ(Peer::state(dm), DisplayStateOff);
+        ASSERT_EQ(Peer::lockState(dm), DisplayLockLocked);
+    }
+
+    void state(const char* s)
+    {
+        call("/control", "setState", std::string("{\"state\":\"") + s + "\"}", false, kShell);
+    }
+
+    void alert(const char* status)
+    {
+        call("/control", "alert", std::string("{\"status\":\"") + status + "\"}", false, kShell);
+    }
+
+    void expectLitAndLocked()
+    {
+        EXPECT_EQ(Peer::state(dm), DisplayStateOnLocked);
+        EXPECT_EQ(Peer::lockState(dm), DisplayLockLocked);
+    }
+};
+
+TEST_F(LitOverTheBusTest, ABannerShowsTheLockScreen)
+{
+    alert("banner-activated");
+    Peer::fireBannerWake(dm);
+    expectLitAndLocked();
+
+    alert("banner-deactivated");
+    EXPECT_EQ(Peer::state(dm), DisplayStateOff);
+}
+
+TEST_F(LitOverTheBusTest, AnAlertShowsTheLockScreen)
+{
+    alert("generic-activated");
+    expectLitAndLocked();
+}
+
+TEST_F(LitOverTheBusTest, SetStateOnShowsTheLockScreen)
+{
+    state("on");
+    expectLitAndLocked();
+}
+
+TEST_F(LitOverTheBusTest, ABannerOnASuspendedDeviceShowsTheLockScreen)
+{
+    dm->handleDisplayEvent(DisplayEventPowerdSuspend);
+    ASSERT_EQ(Peer::state(dm), DisplayStateOffSuspended);
+    alert("banner-activated");
+    Peer::fireBannerWake(dm);
+    dm->handleDisplayEvent(DisplayEventPowerdResume);
+    expectLitAndLocked();
+}
+
+TEST_F(LitOverTheBusTest, AnIncomingCallShowsTheLockScreen)
+{
+    dm->handleDisplayEvent(DisplayEventIncomingCall);
+    expectLitAndLocked();
+}
+
+TEST_F(LitOverTheBusTest, AnIncomingCallOnASuspendedDeviceShowsTheLockScreen)
+{
+    dm->handleDisplayEvent(DisplayEventPowerdSuspend);
+    ASSERT_EQ(Peer::state(dm), DisplayStateOffSuspended);
+    dm->handleDisplayEvent(DisplayEventIncomingCall);
+    dm->handleDisplayEvent(DisplayEventPowerdResume);
+    expectLitAndLocked();
+}
+
+TEST_F(LitOverTheBusTest, TheHomeKeyShowsTheLockScreen)
+{
+    dm->handleDisplayEvent(DisplayEventHomeKeyPress);
+    expectLitAndLocked();
+}
+
+// The user's own way in is as it was: no passcode and on a charger, the power
+// key goes straight to the cards.
+TEST_F(LitOverTheBusTest, ThePowerKeyStillUnlocks)
+{
+    dm->handleDisplayEvent(DisplayEventPowerKeyPress);
+    EXPECT_EQ(Peer::state(dm), DisplayStateOn);
+    EXPECT_EQ(Peer::lockState(dm), DisplayLockUnlocked);
+}
+
+TEST_F(LitOverTheBusTest, ThePowerKeyHeldStillUnlocks)
+{
+    dm->handleDisplayEvent(DisplayEventPowerKeyHold);
+    EXPECT_EQ(Peer::state(dm), DisplayStateOn);
+    EXPECT_EQ(Peer::lockState(dm), DisplayLockUnlocked);
+}
+
+TEST_F(LitOverTheBusTest, ThePowerKeyOnASuspendedDeviceStillUnlocks)
+{
+    dm->handleDisplayEvent(DisplayEventPowerdSuspend);
+    ASSERT_EQ(Peer::state(dm), DisplayStateOffSuspended);
+    dm->handleDisplayEvent(DisplayEventPowerKeyPress);
+    dm->handleDisplayEvent(DisplayEventPowerdResume);
+    EXPECT_EQ(Peer::state(dm), DisplayStateOn);
+    EXPECT_EQ(Peer::lockState(dm), DisplayLockUnlocked);
+}
