@@ -1272,10 +1272,14 @@ bool DisplayManager::usbDockCallback(LSHandle *sh, LSMessage *message, void *ctx
     LSError lserror;
     LSErrorInit(&lserror);
 
-    // {"Charging": boolean, "DockConnected": boolean, "DockPower": false, "DockSerialNo": string, "USBConnected": boolean, "USBName": string}
+    // {"Charging": boolean, "DockConnected": boolean, "DockPower": false, "DockSerialNo": string, "USBConnected": boolean, "USBName": string, "Full": boolean}
+    // "Full" (a full battery on a charger) is batteryd's newer field and is
+    // not read here: "Charging" stays set on a full battery, so a dock is a
+    // dock at 100% too. It is listed so that the signal still validates
+    // where luna.conf turns schemaValidationOption on.
     VALIDATE_SCHEMA_AND_RETURN(sh,
                                message,
-                               SCHEMA_6(REQUIRED(Charging, boolean), REQUIRED(DockConnected, boolean), REQUIRED(DockPower, boolean), REQUIRED(DockSerialNo, string), REQUIRED(USBConnected, boolean), REQUIRED(USBName, string)));
+                               SCHEMA_7(REQUIRED(Charging, boolean), REQUIRED(DockConnected, boolean), REQUIRED(DockPower, boolean), REQUIRED(DockSerialNo, string), REQUIRED(USBConnected, boolean), REQUIRED(USBName, string), OPTIONAL(Full, boolean)));
 
     DisplayManager *dm = (DisplayManager *)ctx;
     int32_t newState = dm->m_chargerConnected;

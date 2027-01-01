@@ -26,6 +26,9 @@
 
 #include "fixture.h"
 
+#include "JSONUtils.h"
+#include "Settings.h"
+
 #include <algorithm>
 
 namespace {
@@ -45,6 +48,32 @@ const char* const kDockPuck =
 const char* const kDockNothing =
     "{\"DockConnected\":false,\"DockPower\":false,\"DockSerialNo\":\"NULL\","
     "\"USBConnected\":false,\"USBName\":\"none\",\"Charging\":false}";
+// A full battery: batteryd keeps "Charging" set and says "Full" beside it.
+const char* const kDockPuckFull =
+    "{\"DockConnected\":true,\"DockPower\":true,\"DockSerialNo\":\"0a1b2c\","
+    "\"USBConnected\":false,\"USBName\":\"none\",\"Charging\":true,\"Full\":true}";
+const char* const kDockUsbFull =
+    "{\"DockConnected\":false,\"DockPower\":false,\"DockSerialNo\":\"NULL\","
+    "\"USBConnected\":true,\"USBName\":\"usb\",\"Charging\":true,\"Full\":true}";
+const char* const kDockPuckFullNotBoolean =
+    "{\"DockConnected\":true,\"DockPower\":true,\"DockSerialNo\":\"0a1b2c\","
+    "\"USBConnected\":false,\"USBName\":\"none\",\"Charging\":true,\"Full\":\"yes\"}";
+const char* const kDockPuckUnknownField =
+    "{\"DockConnected\":true,\"DockPower\":true,\"DockSerialNo\":\"0a1b2c\","
+    "\"USBConnected\":false,\"USBName\":\"none\",\"Charging\":true,\"Sparkling\":true}";
+
+// luna.conf's [General] schemaValidationOption for the length of a test. The
+// images ship 0 (the schemas are not looked at); 2 drops a message that does
+// not fit its schema.
+struct SchemaValidation {
+    explicit SchemaValidation(int option)
+        : m_before(Settings::LunaSettings()->schemaValidationOption)
+    {
+        Settings::LunaSettings()->schemaValidationOption = option;
+    }
+    ~SchemaValidation() { Settings::LunaSettings()->schemaValidationOption = m_before; }
+    int m_before;
+};
 
 std::string battery(int percent)
 {
@@ -182,6 +211,58 @@ TEST_F(DisplayManagerTest, UsbOnTheDockSignalIsUsbCharging)
 {
     fakebus::emitSignal(kPower, "USBDockStatus", kDockUsb);
     EXPECT_TRUE(dm->isUSBCharging());
+    EXPECT_FALSE(dm->isOnPuck());
+}
+
+// A battery that is full on the dock is still on the dock.
+TEST_F(DisplayManagerTest, FullBatteryOnThePuckIsADock)
+{
+    fakebus::emitSignal(kPower, "USBDockStatus", kDockPuckFull);
+    EXPECT_TRUE(dm->isOnPuck());
+    EXPECT_EQ("0a1b2c", dm->puckId());
+}
+
+TEST_F(DisplayManagerTest, FullBatteryOnUsbIsUsbCharging)
+{
+    fakebus::emitSignal(kPower, "USBDockStatus", kDockUsbFull);
+    EXPECT_TRUE(dm->isUSBCharging());
+}
+
+// With the schemas enforced, batteryd's "Full" must not cost the signal.
+TEST_F(DisplayManagerTest, FullFitsTheUSBDockStatusSchema)
+{
+    SchemaValidation enforce(EValidateAndError);
+
+    fakebus::emitSignal(kPower, "USBDockStatus", kDockPuckFull);
+    EXPECT_TRUE(dm->isOnPuck());
+    EXPECT_EQ("0a1b2c", dm->puckId());
+
+    fakebus::emitSignal(kPower, "USBDockStatus", kDockNothing);
+    EXPECT_FALSE(dm->isOnPuck());
+
+    fakebus::emitSignal(kPower, "USBDockStatus", kDockUsbFull);
+    EXPECT_TRUE(dm->isUSBCharging());
+}
+
+// A batteryd from before "Full" still fits.
+TEST_F(DisplayManagerTest, USBDockStatusSchemaDoesNotNeedFull)
+{
+    SchemaValidation enforce(EValidateAndError);
+
+    fakebus::emitSignal(kPower, "USBDockStatus", kDockPuck);
+    EXPECT_TRUE(dm->isOnPuck());
+}
+
+// The schema is still a schema: "Full" is a boolean, and a field nobody
+// knows is not let in with it.
+TEST_F(DisplayManagerTest, USBDockStatusSchemaStillRejects)
+{
+    SchemaValidation enforce(EValidateAndError);
+
+    fakebus::emitSignal(kPower, "USBDockStatus", kDockPuckFullNotBoolean);
+    EXPECT_FALSE(dm->isOnPuck());
+
+    fakebus::emitSignal(kPower, "USBDockStatus", kDockPuckUnknownField);
     EXPECT_FALSE(dm->isOnPuck());
 }
 
