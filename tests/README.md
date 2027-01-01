@@ -43,7 +43,7 @@ getCachedPosition, audiod's getStatus.
 
 | File | What it pins |
 |---|---|
-| `test_power.cpp` | asking batteryd for the state (once, and never an empty USBDockStatus); charger, dock and battery handling; "stay on while charging" held once for both charger signals |
+| `test_power.cpp` | asking batteryd for the state (once, and never an empty USBDockStatus); charger, dock and battery handling; "stay on while charging" held once for both charger signals; batteryd's "Full" beside "Charging" (a full battery on the dock is still a dock) fits the USBDockStatus schema with `schemaValidationOption` enforced, a batteryd without it fits too, and a "Full" that is no boolean or an unknown field does not |
 | `test_location.cpp` | the compass position via getCachedPosition; error and malformed replies |
 | `test_methods.cpp` | every method against hostile payloads; requestBlock and powerKeyBlock released with their client; failures not overwritten; timeout overflow; maximumBrightness kept in every state, clamped, stored, and posted clamped; values restored at start-up |
 | `test_calls.cpp` | call state from audiod (`inCall`) and the proximity sensor held by the phone app |
